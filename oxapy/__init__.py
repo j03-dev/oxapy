@@ -154,8 +154,11 @@ class Oxapy(HttpServer):
                 changed_file_path = event.src_path
                 reload_requested.set()
 
+            # watchdog 7 matches "*.py" only at the top of the watched
+            # directory, so also match each pattern in subdirectories
+            patterns = self.__patterns + ["**/" + p for p in self.__patterns]
             handler = PatternMatchingEventHandler(
-                patterns=self.__patterns, ignore_directories=True
+                patterns=patterns, ignore_directories=True
             )
             handler.on_modified = on_file_changed
             handler.on_created = on_file_changed
