@@ -10,6 +10,7 @@ use pyo3_stub_gen::derive::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::exceptions::IntoPyException;
 use crate::json;
 
 /// Base class for all JWT related exceptions.
@@ -95,8 +96,8 @@ impl Jwt {
         }
         let algorithm =
             Algorithm::from_str(algorithm).map_err(|err| JwtError::new_err(err.to_string()))?;
-        let encoding_key = EncodingKey::from_secret(secret.as_bytes());
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes());
+        let encoding_key = EncodingKey::from_secret(secret.as_bytes()).into_py_exception()?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes()).into_py_exception()?;
         let validation = Validation::new(algorithm);
         Ok(Self {
             encoding_key,
