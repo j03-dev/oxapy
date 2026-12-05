@@ -21,6 +21,8 @@ use crate::{
 
 struct PyTeraFunction {
     callable: Py<PyAny>,
+    pass_context: bool,
+    safe: bool,
 }
 
 impl tera::Function<TeraResult<tera::Value>> for PyTeraFunction {
@@ -30,15 +32,43 @@ impl tera::Function<TeraResult<tera::Value>> for PyTeraFunction {
             let py_kwargs = json::from_struct_to_pydict(kw, py)
                 .map_err(tera::Error::message)?
                 .into_bound(py);
-            let result = self
-                .callable
-                .call(py, (), Some(&py_kwargs))
-                .map_err(tera::Error::message)?
-                .into_bound(py);
+            let result = if self.pass_context {
+                let py_context = json::from_struct_to_pydict(state.context_data(), py)
+                    .map_err(tera::Error::message)?;
+                self.callable.call(py, (py_context,), Some(&py_kwargs))
+            } else {
+                self.callable.call(py, (), Some(&py_kwargs))
+            };
+            let result = result.map_err(tera::Error::message)?.into_bound(py);
             let json_value: Value =
                 json::from_pydict_to_struct(&result).map_err(tera::Error::message)?;
             Ok(tera::Value::from_serializable(&json_value))
         })
+    }
+
+    fn is_safe(&self) -> bool {
+        self.safe
+    }
+}
+
+/// Built-in `csrf_input` template function.
+///
+/// Reads the token from the `csrf_token` keyword argument when provided,
+/// otherwise from the `csrf_token` variable of the current render context.
+/// The value is escaped and the resulting HTML is marked safe so it is not
+/// autoescaped in HTML templates.
+struct CsrfInput;
+
+impl tera::Function<TeraResult<tera::Value>> for CsrfInput {
+    fn call(&self, kwargs: tera::Kwargs, state: &tera::State) -> TeraResult<tera::Value> {
+        let token = match kwargs.get::<&str>("csrf_token")? {
+            Some(token) => token.to_string(),
+            None => state.get::<String>("csrf_token")?.unwrap_or_default(),
+        };
+        let escaped = state.escape(&token)?;
+        Ok(tera::Value::safe_string(&format!(
+            r#"<input type="hidden" name="_csrf_token" value="{escaped}">"#
+        )))
     }
 }
 
@@ -120,15 +150,9 @@ impl Template {
     /// template.load("./templates/**/*.html")
     /// ```
     #[pyo3(signature=(dir="./templates/**/*.html"))]
-    fn load(&mut self, dir: &str, py: Python<'_>) -> PyResult<()> {
-        let callable = py.eval(
-            c"lambda token: f'<input type=\"hidden\" name=\"_csrf_token\" value=\"{token}\">'",
-            None,
-            None,
-        )?;
-        self.register_function("csrf_input".to_string(), callable.into())?;
-
+    fn load(&mut self, dir: &str) -> PyResult<()> {
         if let Some(tera) = Arc::get_mut(&mut self.0) {
+            tera.register_function("csrf_input", CsrfInput);
             tera.load_from_glob(dir).into_py_exception()?;
             Ok(())
         } else {
@@ -151,6 +175,12 @@ impl Template {
     /// Args:
     ///     name (str): The name used to call the function from templates (e.g., `{{ my_function(key=value) }}`).
     ///     callable (Callable): A Python callable that accepts keyword arguments and returns a value.
+    ///     pass_context (bool): When `True`, the callable is called as `callable(context, **kwargs)`
+    ///         where `context` is a dict snapshot of the current template context (including
+    ///         `session`, `csrf_token`, top-level `{% set %}` variables and loop variables).
+    ///         Defaults to `False`.
+    ///     safe (bool): When `True`, the function's output is not autoescaped by Tera. Only use
+    ///         this when the function returns trusted HTML. Defaults to `False`.
     ///
     /// Returns:
     ///     None
@@ -165,9 +195,30 @@ impl Template {
     /// template.load("./templates/**/*.html")
     /// # In template: {{ add(a=1, b=2) }} -> 3
     /// ```
-    pub fn register_function(&mut self, name: String, callable: Py<PyAny>) -> PyResult<()> {
+    ///
+    /// Example with the render context:
+    /// ```python
+    /// def translate(context, key: str = "") -> str:
+    ///     lang = context.get("lang", "fr")
+    ///     return TRANSLATIONS.get(lang, {}).get(key, key)
+    ///
+    /// template.register_function("_t", translate, pass_context=True)
+    /// # In template: {% set lang = session.lang %} {{ _t(key="hello") }}
+    /// ```
+    #[pyo3(signature = (name, callable, pass_context = false, safe = false))]
+    pub fn register_function(
+        &mut self,
+        name: String,
+        callable: Py<PyAny>,
+        pass_context: bool,
+        safe: bool,
+    ) -> PyResult<()> {
         if let Some(tera) = Arc::get_mut(&mut self.0) {
-            let py_func = PyTeraFunction { callable };
+            let py_func = PyTeraFunction {
+                callable,
+                pass_context,
+                safe,
+            };
             tera.register_function(name, py_func);
             Ok(())
         } else {

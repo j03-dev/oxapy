@@ -403,16 +403,19 @@ class CsrfProtect:
         ```
 
     Templates:
-        The ``csrf_input`` function is registered automatically. Use it with the
-        injected ``csrf_token`` variable:
+        The ``csrf_input`` function is registered automatically. It reads the
+        injected ``csrf_token`` variable from the render context:
 
         ```html
         <form method="POST" action="/submit">
-            {{ csrf_input(token=csrf_token) }}
+            {{ csrf_input() }}
             <input type="text" name="username">
             <button type="submit">Submit</button>
         </form>
         ```
+
+        The argument is optional; a custom value can be passed with
+        ``{{ csrf_input(csrf_token=my_token) }}``.
 
     AJAX:
         Read the token from the cookie and send it as a header:

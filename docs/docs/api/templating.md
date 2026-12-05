@@ -19,7 +19,12 @@ Creates an empty engine. Nothing is loaded until `load()` is called.
 #### register_function
 
 ```python
-register_function(name: str, callable) -> None
+register_function(
+    name: str,
+    callable,
+    pass_context: bool = False,
+    safe: bool = False,
+) -> None
 ```
 
 Exposes a Python callable to templates. Must be called **before** `load()`; calling it afterwards raises `RuntimeError`.
@@ -30,6 +35,22 @@ template.register_function("add", lambda a, b: a + b)
 ```
 
 In a template: `{{ add(a=1, b=2) }}` renders `3`.
+
+- `pass_context=True` calls the function as `callable(context, **kwargs)`, where
+  `context` is a dict snapshot of the current template context (context variables,
+  `session`, `csrf_token`, top-level `{% set %}` variables and loop variables).
+- `safe=True` disables HTML autoescaping for the function output. Only use it for
+  trusted markup.
+
+```python
+def translate(context, key: str = "") -> str:
+    lang = context.get("lang", "fr")
+    return TRANSLATIONS.get(lang, {}).get(key, key)
+
+
+template.register_function("_t", translate, pass_context=True)
+template.register_function("badge", lambda: "<b>New</b>", safe=True)
+```
 
 #### load
 
@@ -56,6 +77,7 @@ render(request: Request, name: str, context: dict | None = None) -> Response
 - Uses the template engine attached to the server
 - Serves the result with `Content-Type: text/html`
 - Makes `session` available to templates as `{{ session }}` when the session middleware set it
+- Makes `csrf_token` available to templates as `{{ csrf_token }}` when the CSRF middleware set it
 - Raises `ValueError` if no template engine is configured
 
 ```python
@@ -65,6 +87,26 @@ from oxapy import Router, get, render
 @get("/")
 def index(request):
     return render(request, "index.html", {"title": "Home Page"})
+```
+
+## csrf_input
+
+`Template.load()` registers a built-in `csrf_input` function that renders a hidden
+form field. `render()` injects `csrf_token` into the context automatically, so no
+argument is needed:
+
+```html
+{{ csrf_input() }}
+```
+
+```html
+<input type="hidden" name="_csrf_token" value="..." />
+```
+
+The optional `csrf_token` argument can override the injected value:
+
+```html
+{{ csrf_input(csrf_token=my_token) }}
 ```
 
 ## Example: complete setup

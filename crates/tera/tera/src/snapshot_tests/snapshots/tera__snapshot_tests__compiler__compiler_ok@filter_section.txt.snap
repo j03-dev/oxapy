@@ -1,0 +1,16 @@
+---
+source: tera/src/snapshot_tests/compiler.rs
+expression: compiler.chunk
+input_file: tera/src/snapshot_tests/compiler_inputs/success/filter_section.txt
+---
+=== filter_section.txt ===
+0000 Capture
+0001 WriteText("\nHello ")
+0002 WritePath(["world"])
+0003 WriteText("\n")
+0004 EndCapture
+0005 LoadConst(Map({String("lang"): String("fr")}))
+0006 ApplyFilter("capitalize")
+0007 BuildMap(0)
+0008 ApplyFilter("safe")
+0009 WriteTop
