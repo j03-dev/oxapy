@@ -177,6 +177,19 @@ impl<'t> State<'t> {
         }
     }
 
+    /// Returns a snapshot of the current render context.
+    ///
+    /// The snapshot merges the user-provided context, Tera's global context,
+    /// top-level `{% set %}` variables and the variables of active `{% for %}`
+    /// loops, using the same precedence as variable lookup.
+    ///
+    /// This is intended for custom functions that need to read arbitrary
+    /// variables from the template context rather than receiving them as
+    /// explicit keyword arguments.
+    pub fn context_data(&self) -> Value {
+        self.dump_context()
+    }
+
     /// Whether autoescaping is enabled for the current content
     pub fn autoescaping_enabled(&self) -> bool {
         self.autoescaping_enabled

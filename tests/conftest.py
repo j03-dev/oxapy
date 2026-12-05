@@ -7,6 +7,9 @@ from oxapy import (
     Status,
     Response,
     Redirect,
+    CsrfProtect,
+    render,
+    templating,
 )
 import threading
 import pytest
@@ -95,10 +98,82 @@ def error_handler(_request):
     return Status.INTERNAL_SERVER_ERROR
 
 
+TRANSLATIONS = {"fr": {"hello": "Bonjour"}}
+
+
+def translate(context, key: str = "") -> str:
+    lang = context.get("lang", "fr")
+    if not key:
+        return ""
+    if lang == "en":
+        return key
+    return TRANSLATIONS.get(lang, {}).get(key, key)
+
+
+def badge() -> str:
+    return "<b>ok</b>"
+
+
+@get("/tpl/csrf-auto")
+def tpl_csrf_auto(request):
+    return render(request, "csrf.html")
+
+
+@get("/tpl/csrf-context")
+def tpl_csrf_context(request):
+    return render(request, "csrf.html", {"csrf_token": "ctx-token"})
+
+
+@get("/tpl/csrf-explicit")
+def tpl_csrf_explicit(request):
+    return render(request, "csrf_explicit.html", {"custom": "explicit-token"})
+
+
+@get("/tpl/csrf-escape")
+def tpl_csrf_escape(request):
+    return render(request, "csrf.html", {"csrf_token": '"><script>'})
+
+
+@get("/tpl/translate")
+def tpl_translate(request):
+    return render(request, "translate.html", {"lang_var": "fr"})
+
+
+@get("/tpl/translate-en")
+def tpl_translate_en(request):
+    return render(request, "translate.html", {"lang_var": "en"})
+
+
+@get("/tpl/safe")
+def tpl_safe(request):
+    return render(request, "safe.html")
+
+
 def main(static_dir: Path):
+    template = templating.Template()
+    template.register_function("_t", translate, pass_context=True)
+    template.register_function("badge", badge, safe=True)
+    template.register_function("escaped", badge)
+    template.load(str(static_dir / "templates" / "*.html"))
+
+    csrf_router = (
+        Router().middleware(CsrfProtect(secret=b"test-secret")).route(tpl_csrf_auto)
+    )
+    template_router = Router().routes(
+        [
+            tpl_csrf_context,
+            tpl_csrf_explicit,
+            tpl_csrf_escape,
+            tpl_translate,
+            tpl_translate_en,
+            tpl_safe,
+        ]
+    )
+
     (
         Oxapy(("127.0.0.1", 9999))
         .app_data(AppState())
+        .template(template)
         .attach(
             Router("/api/v1")
             .routes(
@@ -119,6 +194,8 @@ def main(static_dir: Path):
             .middleware(auth_middleware)
             .route(protected_handler)
         )
+        .attach(csrf_router)
+        .attach(template_router)
         .run()
     )
 
@@ -127,6 +204,17 @@ def main(static_dir: Path):
 def static_files_dir(tmp_path_factory):
     static_dir = tmp_path_factory.mktemp("static_test")
     (static_dir / "index.html").write_text("<h1>Hello from static file</h1>")
+
+    templates = static_dir / "templates"
+    templates.mkdir()
+    (templates / "csrf.html").write_text("{{ csrf_input() }}")
+    (templates / "csrf_explicit.html").write_text(
+        "{{ csrf_input(csrf_token=custom) }}"
+    )
+    (templates / "translate.html").write_text(
+        '{% set lang = lang_var %}{{ _t(key="hello") }}'
+    )
+    (templates / "safe.html").write_text("{{ badge() }}|{{ escaped() }}")
     return static_dir
 
 

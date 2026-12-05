@@ -186,10 +186,13 @@ def my_middleware(request, next, **kwargs):
 
 - Templates are loaded via `Template.load(glob_pattern)` (Tera syntax)
 - Custom functions must be registered **before** `load()`: `template.register_function("name", fn)`
+- `register_function(name, fn, pass_context=False, safe=False)`:
+  - `pass_context=True` calls `fn(context, **kwargs)` with a snapshot of the render context
+  - `safe=True` disables HTML autoescaping for the function output
 - `render(request, "template.html", context)` auto-injects:
   - `session` dict (if `Session` middleware is active and `request.session` exists)
   - `csrf_token` string (if `CsrfProtect` middleware is active and `request.csrf_token` exists)
-  - `csrf_token` string (if `CsrfProtect` middleware is active and `request.csrf_token` exists)
+- Built-in `csrf_input()` renders a hidden `_csrf_token` field from the `csrf_token` context variable (or an explicit `csrf_input(csrf_token=...)`)
 
 ### Python Modules (oxapy/__init__.py)
 

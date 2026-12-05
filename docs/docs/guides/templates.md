@@ -76,13 +76,13 @@ When `CsrfProtect` is active, the built-in `csrf_input` template function is als
 
 ```html
 <form method="POST" action="/submit">
-  {{ csrf_input(token=csrf_token) }}
+  {{ csrf_input() }}
   <input type="text" name="username" />
   <button type="submit">Submit</button>
 </form>
 ```
 
-This renders a hidden `<input>` with the token — no manual passing required. See the [CSRF Protection guide](./csrf-protection) for details.
+`render()` already injects `csrf_token` into the template context, so `{{ csrf_input() }}` works without passing anything. See the [CSRF Protection guide](./csrf-protection) for details.
 
 ## Custom template functions
 
@@ -105,6 +105,48 @@ def main():
 <p>{{ _t(key="hello") }}</p>
 ```
 
+### Accessing the render context
+
+Pass `pass_context=True` to give the function a snapshot of the current template
+context as its first argument. This is useful when a value is already available
+in the context (for example `session`, `{% set %}` variables or loop variables)
+and you do not want to repeat it on every call:
+
+```python
+def translate(context, key: str = "") -> str:
+    lang = context.get("lang", "fr")
+    return TRANSLATIONS.get(lang, {}).get(key, key)
+
+
+template.register_function("_t", translate, pass_context=True)
+```
+
+```html
+{% set lang = session.lang | default(value="fr") %}
+<p>{{ _t(key="hello") }}</p>
+```
+
+The context snapshot includes variables passed to `render()`, the automatic
+`session` and `csrf_token` variables, top-level `{% set %}` variables and the
+variables of active `{% for %}` loops.
+
+### Trusted HTML output
+
+Function output is HTML-escaped by default. When a function returns trusted
+markup, register it with `safe=True` to disable autoescaping:
+
+```python
+template.register_function("badge", lambda: "<b>New</b>", safe=True)
+```
+
+:::warning
+
+Only use `safe=True` for output you control. Errors when `pass_context=True` or
+`safe=True` are passed after `load()` behave like any other registration and
+raise a `RuntimeError`.
+
+:::
+
 :::warning
 
 Register all custom functions **before** calling `load()`. Tera validates function references when templates are loaded, and `register_function()` raises a `RuntimeError` after `load()` has been called.
@@ -114,7 +156,7 @@ Register all custom functions **before** calling `load()`. Tera validates functi
 ## Template lifecycle
 
 - `Template()` creates an empty engine; nothing is loaded yet.
-- `register_function(name, callable)` exposes a Python callable to templates (must be called before `load()`).
+- `register_function(name, callable, pass_context=False, safe=False)` exposes a Python callable to templates (must be called before `load()`).
 - `load(dir="./templates/**/*.html")` parses and validates all matching templates.
 - `render(request, name, context)` renders a template and returns a `Response`.
 

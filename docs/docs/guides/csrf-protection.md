@@ -48,11 +48,13 @@ The `render()` function automatically injects `csrf_token` into the template con
 
 ```html
 <form method="POST" action="/transfer">
-  {{ csrf_input(token=csrf_token) }}
+  {{ csrf_input() }}
   <input type="text" name="amount" />
   <button type="submit">Transfer</button>
 </form>
 ```
+
+`render()` injects `csrf_token` into the template context automatically, so `{{ csrf_input() }}` needs no argument.
 
 This outputs:
 

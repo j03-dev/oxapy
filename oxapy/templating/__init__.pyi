@@ -81,7 +81,7 @@ class Template:
         template.load("./templates/**/*.html")
         ```
         """
-    def register_function(self, name: builtins.str, callable: typing.Any) -> None:
+    def register_function(self, name: builtins.str, callable: typing.Any, pass_context: builtins.bool = False, safe: builtins.bool = False) -> None:
         r"""
         Register a Python function as a custom template function.
         
@@ -95,6 +95,12 @@ class Template:
         Args:
             name (str): The name used to call the function from templates (e.g., `{{ my_function(key=value) }}`).
             callable (Callable): A Python callable that accepts keyword arguments and returns a value.
+            pass_context (bool): When `True`, the callable is called as `callable(context, **kwargs)`
+                where `context` is a dict snapshot of the current template context (including
+                `session`, `csrf_token`, top-level `{% set %}` variables and loop variables).
+                Defaults to `False`.
+            safe (bool): When `True`, the function's output is not autoescaped by Tera. Only use
+                this when the function returns trusted HTML. Defaults to `False`.
         
         Returns:
             None
@@ -108,6 +114,16 @@ class Template:
         template.register_function("add", lambda a, b: a + b)
         template.load("./templates/**/*.html")
         # In template: {{ add(a=1, b=2) }} -> 3
+        ```
+        
+        Example with the render context:
+        ```python
+        def translate(context, key: str = "") -> str:
+            lang = context.get("lang", "fr")
+            return TRANSLATIONS.get(lang, {}).get(key, key)
+        
+        template.register_function("_t", translate, pass_context=True)
+        # In template: {% set lang = session.lang %} {{ _t(key="hello") }}
         ```
         """
 
