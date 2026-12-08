@@ -27,17 +27,17 @@ struct PyTeraFunction {
 
 impl tera::Function<TeraResult<tera::Value>> for PyTeraFunction {
     fn call(&self, kwargs: tera::Kwargs, state: &tera::State) -> TeraResult<tera::Value> {
-        let kw: Value = kwargs.deserialize()?;
         Python::attach(|py| {
-            let py_kwargs = json::from_struct_to_pydict(kw, py)
+            let kw: Value = kwargs.deserialize()?;
+            let kwargs = json::from_struct_to_pydict(kw, py)
                 .map_err(tera::Error::message)?
                 .into_bound(py);
             let result = if self.pass_context {
-                let py_context = json::from_struct_to_pydict(state.context_data(), py)
+                let ctx = json::from_struct_to_pydict(state.context_data(), py)
                     .map_err(tera::Error::message)?;
-                self.callable.call(py, (py_context,), Some(&py_kwargs))
+                self.callable.call(py, (ctx,), Some(&kwargs))
             } else {
-                self.callable.call(py, (), Some(&py_kwargs))
+                self.callable.call(py, (), Some(&kwargs))
             };
             let result = result.map_err(tera::Error::message)?.into_bound(py);
             let json_value: Value =
