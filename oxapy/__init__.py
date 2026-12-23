@@ -165,7 +165,9 @@ class Oxapy(HttpServer):
             handler.on_deleted = on_file_changed
 
             observer = Observer()
-            observer.schedule(handler, self.__watch_dir, recursive=True)
+            observer.schedule(
+                handler, os.path.abspath(self.__watch_dir), recursive=True
+            )
             observer.start()
 
         try:

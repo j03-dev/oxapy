@@ -41,7 +41,7 @@ The worker is spawned by re-executing your script with `sys.argv`, so an unguard
 
 ## Watching specific patterns and directories
 
-By default it watches `*.py` files under the current directory (`"."`). Adjust with `set_patterns()` and `set_watch_dir()`:
+By default it watches `*.py` files under the current directory (`"."`) recursively, including directories such as `node_modules`. The configured watch directory is normalized to an absolute path for the watcher; use `set_watch_dir()` to limit the recursive scan to your application directory, and `set_patterns()` to choose which file changes trigger reloads:
 
 ```python
 (
