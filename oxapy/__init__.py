@@ -166,7 +166,7 @@ class Oxapy(HttpServer):
 
             observer = Observer()
             observer.schedule(
-                handler, os.path.abspath(self.__watch_dir), recursive=True
+                handler, os.path.realpath(self.__watch_dir), recursive=True
             )
             observer.start()
 

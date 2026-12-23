@@ -3,7 +3,7 @@ import os
 import oxapy
 
 
-def test_reload_watches_absolute_directory(monkeypatch):
+def _scheduled_watch(monkeypatch, app):
     scheduled = {}
 
     class Worker:
@@ -39,7 +39,36 @@ def test_reload_watches_absolute_directory(monkeypatch):
     monkeypatch.setattr(oxapy.subprocess, "Popen", lambda *args, **kwargs: Worker())
     monkeypatch.setattr(oxapy, "Observer", Observer)
 
-    oxapy.Oxapy(("127.0.0.1", 0))._run_supervisor(1, reload=True)
+    app._run_supervisor(1, reload=True)
+    return scheduled
 
-    assert scheduled["path"] == os.path.abspath(".")
+
+def test_reload_watches_absolute_directory(monkeypatch, tmp_path):
+    work_dir = tmp_path / "work"
+    (work_dir / "app").mkdir(parents=True)
+    monkeypatch.chdir(work_dir)
+
+    scheduled = _scheduled_watch(
+        monkeypatch, oxapy.Oxapy(("127.0.0.1", 0)).set_watch_dir("app")
+    )
+
+    assert scheduled["path"] == os.path.abspath("app")
+    assert scheduled["recursive"] is True
+
+
+def test_reload_resolves_symlink_before_parent(monkeypatch, tmp_path):
+    work_dir = tmp_path / "work"
+    target_dir = tmp_path / "external" / "app" / "sub"
+    work_dir.mkdir()
+    target_dir.mkdir(parents=True)
+    (work_dir / "link").symlink_to(target_dir, target_is_directory=True)
+    monkeypatch.chdir(work_dir)
+
+    watch_dir = os.path.join("link", os.pardir)
+    scheduled = _scheduled_watch(
+        monkeypatch, oxapy.Oxapy(("127.0.0.1", 0)).set_watch_dir(watch_dir)
+    )
+
+    assert scheduled["path"] == os.path.realpath(watch_dir)
+    assert scheduled["path"] == str(target_dir.parent)
     assert scheduled["recursive"] is True
