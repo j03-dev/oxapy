@@ -33,8 +33,18 @@ fn handles_undefined_correctly() {
         ("{% if hey.other or true %}truthy{% endif %}", None),
         ("{{ m.key | default(value='fallback') }}", Some("fallback")),
         ("{{ m.key.foo | default(value='fallback') }}", None),
+        ("{{ m.key }}", None),
+        ("{{ m.key.foo }}", None),
+        ("{{ m['key'] }}", None),
+        ("{% set obj = {'b': hey} %}{{ obj.b }}", None),
         ("{{ hey | safe }}", None),
         ("{{ m.key | safe }}", None),
+        ("{{ hey ~ 'x' }}", None),
+        ("{{ 'x' ~ hey }}", None),
+        ("{{ m.key ~ 'x' }}", None),
+        ("{{ 'x' ~ m.key }}", None),
+        ("{{ 'x' ~ none }}", Some("x")),
+        ("{{ 'x' ~ (hey or 'y') }}", Some("xy")),
     ];
 
     for (input, expected) in tests {
@@ -49,4 +59,13 @@ fn handles_undefined_correctly() {
             assert!(res.is_err());
         }
     }
+
+    let mut tera = Tera::default();
+    tera.add_raw_template("tpl", "{{ m.key }}").unwrap();
+    let err = tera.render("tpl", &context).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Field `key` exists but its value is undefined"),
+        "unexpected error: {err}"
+    );
 }
