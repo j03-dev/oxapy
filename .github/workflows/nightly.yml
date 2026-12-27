@@ -1,0 +1,208 @@
+# Builds prerelease ("nightly") wheels from the `nightly` integration branch
+# and attaches them to a GitHub pre-release.
+#
+# The schedule trigger only fires from the repository's default branch, so
+# merge this workflow into main to enable the nightly cron. Pushes to
+# `nightly` and manual dispatches run it immediately.
+name: Nightly
+
+on:
+  push:
+    branches:
+      - nightly
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+          fetch-depth: 0
+      - id: meta
+        run: |
+          DATE="$(date -u +%Y%m%d%H%M)"
+          echo "version=0.11.9-dev${DATE}" >> "$GITHUB_OUTPUT"
+          echo "tag=nightly-${DATE}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run tests
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.9,<2.0" pytest requests
+          python scripts/stamp_nightly_version.py "${{ needs.prepare.outputs.version }}"
+          maturin develop --release
+          pytest -q tests
+
+  linux:
+    needs: prepare
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+            args: --release --out dist --interpreter 3.10 3.11 3.12 3.13 3.14
+          - runner: ubuntu-22.04
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Stamp nightly version
+        run: python scripts/stamp_nightly_version.py "${{ needs.prepare.outputs.version }}"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: ${{ matrix.platform.args || '--release --out dist --find-interpreter' }}
+          sccache: true
+          manylinux: 2_28
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: x64
+            python_arch: x64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.platform.python_arch }}
+      - name: Stamp nightly version
+        run: python scripts/stamp_nightly_version.py "${{ needs.prepare.outputs.version }}"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --find-interpreter
+          sccache: true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-windows-${{ matrix.platform.target }}
+          path: dist
+
+  macos:
+    needs: prepare
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-15-intel
+            target: x86_64
+          - runner: macos-latest
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Stamp nightly version
+        run: python scripts/stamp_nightly_version.py "${{ needs.prepare.outputs.version }}"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --find-interpreter
+          sccache: true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist
+
+  sdist:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: nightly
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Stamp nightly version
+        run: python scripts/stamp_nightly_version.py "${{ needs.prepare.outputs.version }}"
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-sdist
+          path: dist
+
+  release:
+    name: Publish nightly pre-release
+    runs-on: ubuntu-latest
+    needs: [prepare, test, linux, windows, macos, sdist]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly $VERSION" \
+            --notes "Automated nightly pre-release of the \`nightly\` integration branch.
+
+          Version: \`$VERSION\`
+
+          Install from release assets, e.g.:
+          \`\`\`bash
+          pip install --pre oxapy==$VERSION
+          \`\`\`
+          (until this dev version is available on an index, download the matching wheel from this release)."
