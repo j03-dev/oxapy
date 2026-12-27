@@ -4,15 +4,14 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cors::Cors;
 use exceptions::IntoPyException;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
-use middleware::MiddlewareChain;
 use multipart::File;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -36,8 +35,6 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::middleware::Middleware;
-
 mod cors;
 #[macro_use]
 mod exceptions;
@@ -57,7 +54,6 @@ pyo3_stub_gen::define_stub_info_gatherer!(stub_info);
 
 struct ProcessRequest {
     match_route: Option<OwnedMatchRoute>,
-    middlewares: Option<Arc<[Middleware]>>,
     request: Request,
     response_sender: oneshot::Sender<Response>,
     cors: Option<Arc<Cors>>,
@@ -75,24 +71,38 @@ struct Context {
 }
 
 struct ShutDownSignal {
-    rx: Receiver<()>,
+    rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
-        let running = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = channel::<()>(1);
-        ctrlc::set_handler(move || {
-            println!("\nShutting Down...");
-            running.store(false, Ordering::SeqCst);
-            let _ = block_on(tx.send(()), None);
-        })
-        .into_py_exception()?;
-        Ok(Self { rx })
+        // Install the Ctrl-C handler only once per process so that multiple
+        // HttpServer instances can be created in the same process.
+        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+        let tx = match SHUTDOWN.get() {
+            Some(tx) => tx,
+            None => {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                let signal_tx = tx.clone();
+                ctrlc::set_handler(move || {
+                    println!("\nShutting Down...");
+                    let _ = signal_tx.send(true);
+                })
+                .into_py_exception()?;
+                let _ = SHUTDOWN.set(tx);
+                SHUTDOWN.get().expect("shutdown sender initialized")
+            }
+        };
+
+        Ok(Self { rx: tx.subscribe() })
     }
 
     async fn wait(&mut self) {
-        self.rx.recv().await;
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.changed().await;
     }
 }
 
@@ -593,14 +603,13 @@ impl ProcessRequest {
     pub async fn respond(self, is_async: bool) {
         let Self {
             match_route,
-            middlewares,
             wrapper,
             request,
             response_sender,
             cors,
         } = self;
 
-        let response = Self::dispatch(match_route, middlewares, wrapper, request, is_async)
+        let response = Self::dispatch(match_route, wrapper, request, is_async)
             .await
             .unwrap_or_else(Response::from)
             .apply_cors(&cors)
@@ -611,7 +620,6 @@ impl ProcessRequest {
 
     async fn dispatch(
         match_route: Option<OwnedMatchRoute>,
-        middlewares: Option<Arc<[Middleware]>>,
         wrapper: Option<Arc<Py<PyAny>>>,
         request: Request,
         is_async: bool,
@@ -636,15 +644,8 @@ impl ProcessRequest {
                 Some(build_route_params(py, &match_route.params)?)
             };
 
-            let res = match middlewares.as_deref() {
-                Some(chain) => MiddlewareChain::execute(
-                    py,
-                    chain,
-                    route.sequence,
-                    &route.handler,
-                    (&request,),
-                    kwargs.as_ref(),
-                ),
+            let res = match route.chain.as_deref() {
+                Some(chain) => chain.call(py, (&request,), kwargs.as_ref()),
                 None => route.handler.call(py, (&request,), kwargs.as_ref()),
             }?;
 
