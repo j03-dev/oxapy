@@ -190,12 +190,7 @@ impl Serializer {
     ) -> PyResult<Bound<'a, PyDict>> {
         let json_value = json::from_pydict_to_struct(&attr)?;
 
-        let schema_value = Self::json_schema_value(&slf.get_type(), false, py)?;
-
-        let validator = jsonschema::options()
-            .should_validate_formats(true)
-            .build(&schema_value)
-            .into_py_exception()?;
+        let validator = Self::compiled_validator(&slf.get_type(), false, py)?;
 
         validator
             .validate(&json_value)
@@ -432,8 +427,19 @@ impl Serializer {
     }
 }
 
-fn cache(py: Python<'_>) -> &Arc<Mutex<HashMap<String, Value>>> {
-    static CACHE: PyOnceLock<Arc<Mutex<HashMap<String, Value>>>> = PyOnceLock::new();
+/// Cache key: (class object identity, nullable flag).
+/// The cache entry keeps a strong reference to the class so the pointer
+/// identity cannot be reused after the class would otherwise be collected.
+type SchemaKey = (usize, bool);
+
+struct SchemaCacheEntry {
+    _cls: Py<PyType>,
+    schema: Value,
+    validator: Option<Arc<jsonschema::Validator>>,
+}
+
+fn cache(py: Python<'_>) -> &Arc<Mutex<HashMap<SchemaKey, SchemaCacheEntry>>> {
+    static CACHE: PyOnceLock<Arc<Mutex<HashMap<SchemaKey, SchemaCacheEntry>>>> = PyOnceLock::new();
     CACHE.get_or_init(py, || Arc::new(Mutex::new(HashMap::default())))
 }
 
@@ -443,19 +449,42 @@ impl Serializer {
         nullable: bool,
         py: Python<'_>,
     ) -> PyResult<Value> {
-        let mut properties = Map::with_capacity(16);
-        let mut required_fields = Vec::with_capacity(8);
+        let mut visiting = Vec::new();
+        Self::json_schema_value_inner(cls, nullable, py, &mut visiting)
+    }
 
-        let class_name = cls.name()?;
+    fn json_schema_value_inner(
+        cls: &Bound<'_, PyType>,
+        nullable: bool,
+        py: Python<'_>,
+        visiting: &mut Vec<SchemaKey>,
+    ) -> PyResult<Value> {
+        let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
         if let Some(value) = cache(py)
             .lock()
             .into_py_exception()?
-            .get(&class_name.to_string())
-            .cloned()
+            .get(&key)
+            .map(|entry| entry.schema.clone())
         {
             return Ok(value);
         }
+
+        // Guard against self-referential serializer definitions.
+        if visiting.contains(&key) {
+            let ty = if nullable {
+                json!(["object", "null"])
+            } else {
+                json!("object")
+            };
+            let mut placeholder = Map::with_capacity(1);
+            placeholder.insert("type".to_string(), ty);
+            return Ok(json!(placeholder));
+        }
+        visiting.push(key);
+
+        let mut properties = Map::with_capacity(16);
+        let mut required_fields = Vec::with_capacity(8);
 
         let attrs = cls.dir()?;
         for attr in attrs.iter() {
@@ -471,8 +500,12 @@ impl Serializer {
                     if field.required {
                         required_fields.push(attr_name.clone());
                     }
-                    let nested_schema =
-                        Self::json_schema_value(&attr_obj.get_type(), field.nullable, py)?;
+                    let nested_schema = Self::json_schema_value_inner(
+                        &attr_obj.get_type(),
+                        field.nullable,
+                        py,
+                        visiting,
+                    )?;
 
                     if field.many {
                         let mut array_schema = Map::with_capacity(2);
@@ -495,6 +528,8 @@ impl Serializer {
             }
         }
 
+        visiting.pop();
+
         let mut schema = Map::with_capacity(5);
         if nullable {
             schema.insert("type".to_string(), json!(["object", "null"]))
@@ -510,12 +545,50 @@ impl Serializer {
 
         let final_schema = json!(schema);
 
-        cache(py)
-            .lock()
-            .into_py_exception()?
-            .insert(class_name.to_string(), final_schema.clone());
+        cache(py).lock().into_py_exception()?.insert(
+            key,
+            SchemaCacheEntry {
+                _cls: cls.clone().unbind(),
+                schema: final_schema.clone(),
+                validator: None,
+            },
+        );
 
         Ok(final_schema)
+    }
+
+    fn compiled_validator(
+        cls: &Bound<'_, PyType>,
+        nullable: bool,
+        py: Python<'_>,
+    ) -> PyResult<Arc<jsonschema::Validator>> {
+        let key: SchemaKey = (cls.as_ptr() as usize, nullable);
+
+        {
+            let guard = cache(py).lock().into_py_exception()?;
+            if let Some(validator) = guard.get(&key).and_then(|entry| entry.validator.clone()) {
+                return Ok(validator);
+            }
+        }
+
+        // Ensure the schema has been built (and inserted into the cache) first.
+        Self::json_schema_value(cls, nullable, py)?;
+
+        let mut guard = cache(py).lock().into_py_exception()?;
+        let entry = guard
+            .get_mut(&key)
+            .ok_or_else(|| PyException::new_err("serializer schema cache entry disappeared"))?;
+        if let Some(validator) = entry.validator.clone() {
+            return Ok(validator);
+        }
+        let validator = Arc::new(
+            jsonschema::options()
+                .should_validate_formats(true)
+                .build(&entry.schema)
+                .into_py_exception()?,
+        );
+        entry.validator = Some(validator.clone());
+        Ok(validator)
     }
 }
 
