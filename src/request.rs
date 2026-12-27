@@ -16,9 +16,11 @@ use pyo3_stub_gen::derive::*;
 use url::form_urlencoded;
 
 use crate::response::Response;
+use crate::routing::OwnedMatchRoute;
 use crate::status::Status;
-use crate::{Context, ProcessRequest, json, multipart::File, templating::Template};
-use crate::{middleware::Middleware, routing::OwnedMatchRoute};
+use crate::{
+    Context, IntoPyException, ProcessRequest, json, multipart::File, templating::Template,
+};
 use crate::{multipart::parse_multipart, response::Body};
 
 /// HTTP request object containing information about the incoming request.
@@ -296,12 +298,11 @@ impl Request {
         let matched = ctx.routers.iter().find_map(|router| {
             router
                 .find(self.method.as_str(), self.uri.path())
-                .map(|m| (OwnedMatchRoute::from(m), router.middlewares.clone()))
+                .map(OwnedMatchRoute::from)
         });
 
-        if let Some((match_route, middlewares)) = matched {
-            self.handle_found_route(&ctx, match_route, middlewares)
-                .await
+        if let Some(match_route) = matched {
+            self.handle_found_route(&ctx, match_route).await
         } else {
             self.handle_not_found(&ctx).await
         }
@@ -311,13 +312,11 @@ impl Request {
         self,
         ctx: &Context,
         match_route: OwnedMatchRoute,
-        middlewares: Option<Arc<[Middleware]>>,
     ) -> Result<hyper::Response<Body>, hyper::http::Error> {
         let (response_sender, response_receiver) = oneshot::channel();
 
         let process_request = ProcessRequest {
             match_route: Some(match_route),
-            middlewares,
             request: self,
             response_sender,
             wrapper: ctx.wrapper.clone(),
@@ -335,7 +334,6 @@ impl Request {
 
         let process_request = ProcessRequest {
             match_route: None,
-            middlewares: None,
             request: self,
             response_sender,
             wrapper: ctx.wrapper.clone(),

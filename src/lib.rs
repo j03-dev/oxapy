@@ -14,7 +14,6 @@ use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
-use middleware::MiddlewareChain;
 use multipart::File;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -37,8 +36,6 @@ use tokio::sync::{
 };
 use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
-
-use crate::middleware::Middleware;
 
 mod cors;
 #[macro_use]
@@ -63,7 +60,6 @@ const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ProcessRequest {
     match_route: Option<OwnedMatchRoute>,
-    middlewares: Option<Arc<[Middleware]>>,
     request: Request,
     response_sender: oneshot::Sender<Response>,
     cors: Option<Arc<CorsConfig>>,
@@ -781,7 +777,6 @@ impl ProcessRequest {
     pub async fn respond(self, is_async: bool) {
         let Self {
             match_route,
-            middlewares,
             wrapper,
             request,
             response_sender,
@@ -794,7 +789,7 @@ impl ProcessRequest {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
 
-        let response = Self::dispatch(match_route, middlewares, wrapper, request, is_async)
+        let response = Self::dispatch(match_route, wrapper, request, is_async)
             .await
             .unwrap_or_else(Response::from)
             .apply_cors(&cors, origin.as_deref())
@@ -805,7 +800,6 @@ impl ProcessRequest {
 
     async fn dispatch(
         match_route: Option<OwnedMatchRoute>,
-        middlewares: Option<Arc<[Middleware]>>,
         wrapper: Option<Arc<Py<PyAny>>>,
         request: Request,
         is_async: bool,
@@ -830,15 +824,8 @@ impl ProcessRequest {
                 Some(build_route_params(py, &match_route.params)?)
             };
 
-            let res = match middlewares.as_deref() {
-                Some(chain) => MiddlewareChain::execute(
-                    py,
-                    chain,
-                    route.sequence,
-                    &route.handler,
-                    (&request,),
-                    kwargs.as_ref(),
-                ),
+            let res = match route.chain.as_deref() {
+                Some(chain) => chain.call(py, (&request,), kwargs.as_ref()),
                 None => route.handler.call(py, (&request,), kwargs.as_ref()),
             }?;
 
