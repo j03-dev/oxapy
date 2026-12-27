@@ -6,7 +6,7 @@ use hyper::{
 use pyo3::{Py, prelude::*, types::PyAny};
 
 use crate::{
-    Response, cors::Cors, exceptions::IntoPyException, exceptions::*, json, response::ResponseBody,
+    Response, exceptions::IntoPyException, exceptions::*, json, response::ResponseBody,
     status::Status,
 };
 
@@ -112,17 +112,6 @@ impl From<PyErr> for Response {
             let body = serde_json::json!({ "detail": detail }).to_string();
             response.set_body(body)
         })
-    }
-}
-
-impl TryFrom<Cors> for Response {
-    type Error = PyErr;
-
-    #[inline]
-    fn try_from(cors: Cors) -> Result<Self, Self::Error> {
-        let mut response = Response::from(Status::NO_CONTENT);
-        cors.apply_headers(&mut response)?;
-        Ok(response)
     }
 }
 

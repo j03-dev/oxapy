@@ -4,11 +4,11 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use cors::Cors;
-use exceptions::IntoPyException;
+use cors::{Cors, CorsConfig};
+use exceptions::{BadRequestError, IntoPyException};
 use hyper_util::rt::TokioExecutor;
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
@@ -60,7 +60,7 @@ struct ProcessRequest {
     middlewares: Option<Arc<[Middleware]>>,
     request: Request,
     response_sender: oneshot::Sender<Response>,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
     wrapper: Option<Arc<Py<PyAny>>>,
 }
 
@@ -71,28 +71,42 @@ struct Context {
     routers: Vec<Arc<Router>>,
     template: Option<Arc<Template>>,
     wrapper: Option<Arc<Py<PyAny>>>,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
 }
 
 struct ShutDownSignal {
-    rx: Receiver<()>,
+    rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
-        let running = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = channel::<()>(1);
-        ctrlc::set_handler(move || {
-            println!("\nShutting Down...");
-            running.store(false, Ordering::SeqCst);
-            let _ = block_on(tx.send(()), None);
-        })
-        .into_py_exception()?;
-        Ok(Self { rx })
+        // Install the Ctrl-C handler only once per process so that multiple
+        // HttpServer instances can be created in the same process.
+        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+        let tx = match SHUTDOWN.get() {
+            Some(tx) => tx,
+            None => {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                let signal_tx = tx.clone();
+                ctrlc::set_handler(move || {
+                    println!("\nShutting Down...");
+                    let _ = signal_tx.send(true);
+                })
+                .into_py_exception()?;
+                let _ = SHUTDOWN.set(tx);
+                SHUTDOWN.get().expect("shutdown sender initialized")
+            }
+        };
+
+        Ok(Self { rx: tx.subscribe() })
     }
 
     async fn wait(&mut self) {
-        self.rx.recv().await;
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.changed().await;
     }
 }
 
@@ -149,7 +163,7 @@ struct HttpServer {
     app_data: Option<Arc<Py<PyAny>>>,
     wrapper: Option<Arc<Py<PyAny>>>,
     channel_capacity: usize,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
     is_async: bool,
     routers: Vec<Arc<Router>>,
     max_connections: Arc<Semaphore>,
@@ -323,7 +337,7 @@ impl HttpServer {
     /// server.cors(cors)
     /// ```
     fn cors(mut slf: PyRefMut<'_, Self>, cors: Cors) -> PyRefMut<'_, Self> {
-        slf.cors = Some(Arc::new(cors));
+        slf.cors = Some(Arc::new(CorsConfig::from(&cors)));
         slf
     }
 
@@ -600,10 +614,16 @@ impl ProcessRequest {
             cors,
         } = self;
 
+        let origin = request
+            .headers
+            .get(hyper::header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
         let response = Self::dispatch(match_route, middlewares, wrapper, request, is_async)
             .await
             .unwrap_or_else(Response::from)
-            .apply_cors(&cors)
+            .apply_cors(&cors, origin.as_deref())
             .unwrap_or_else(Response::from);
 
         let _ = response_sender.send(response);
@@ -697,7 +717,10 @@ fn build_route_params<'py>(
 
 fn parse_params_value<'py>(py: Python<'py>, value: &str, ty: &str) -> PyResult<Bound<'py, PyAny>> {
     match ty {
-        "int" => Ok(PyInt::new(py, value.parse::<i64>()?).into_any()),
+        "int" => value
+            .parse::<i64>()
+            .map(|parsed| PyInt::new(py, parsed).into_any())
+            .map_err(|_| PyErr::new::<BadRequestError, _>("Invalid integer parameter")),
         "str" => Ok(PyString::new(py, value).into_any()),
         "slug" => {
             static RE: PyOnceLock<Regex> = PyOnceLock::new();

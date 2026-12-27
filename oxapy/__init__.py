@@ -473,7 +473,17 @@ class CsrfProtect:
                 except Exception:
                     pass
 
-            if not submitted or not hmac.compare_digest(submitted, token):
+            valid = False
+            if isinstance(submitted, str):
+                if hmac.compare_digest(submitted, token):
+                    valid = True
+                else:
+                    # The cookie (and therefore the documented AJAX header)
+                    # carries the signed value `token.signature`.
+                    verified = _verify_csrf_token(self.secret, submitted)
+                    if verified is not None and hmac.compare_digest(verified, token):
+                        valid = True
+            if not valid:
                 raise exceptions.ForbiddenError("CSRF token missing or invalid")
 
             response = convert_to_response(next(request, **kwargs))
