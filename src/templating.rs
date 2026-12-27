@@ -274,7 +274,7 @@ impl Template {
 #[pyfunction]
 #[pyo3(signature=(request, name, context=None))]
 fn render(
-    request: Request,
+    request: PyRef<'_, Request>,
     name: &str,
     context: Option<Bound<'_, PyDict>>,
     py: Python<'_>,

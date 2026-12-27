@@ -27,6 +27,7 @@ pyo3-stub-gen = { git = "https://github.com/Jij-Inc/pyo3-stub-gen", branch = "ma
 # Async / Futures
 futures-util = "0.3.33"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 # HTTP stack
 hyper = { version = "1", features = ["full"] }

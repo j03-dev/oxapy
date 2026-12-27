@@ -40,17 +40,19 @@ See the [Static Files guide](../guides/static-files) for worked examples.
 ## send_file
 
 ```python
-send_file(path: str) -> Response
+send_file(path: str, request: Request | None = None) -> Response
 ```
 
-Returns a `Response` containing the file at `path`.
+Returns a streaming `Response` for the file at `path`. Pass the current `request` to enable `If-None-Match` → `304` handling (as `static_file()` does).
 
 | Behavior | Result |
 | --- | --- |
 | Path does not exist | raises `NotFoundError` → **404 Not Found** |
 | Path is a directory | raises `ForbiddenError` → **403 Forbidden** |
-| Content type | guessed from the extension via `mimetypes`, falling back to `application/octet-stream` |
+| Content type | guessed from the extension, falling back to `application/octet-stream` |
 | Status | `200 OK` (the default) |
+| Streaming | body is streamed asynchronously in chunks; `Content-Length` and `ETag` are set |
+| Conditional GET | matching `If-None-Match` returns `304 Not Modified` with an empty body |
 
 ```python
 from oxapy import get, send_file
@@ -61,9 +63,9 @@ def report(request):
     return send_file("./files/report.pdf")
 ```
 
-:::note The whole file is read into memory
+:::note Streaming and path safety
 
-`send_file()` loads the entire file into a single buffer before responding. For large files prefer [`FileStreaming`](../guides/file-streaming), which reads in chunks. `send_file()` also performs **no** traversal protection — it opens whatever path you give it.
+`send_file()` streams the file asynchronously in chunks (it no longer loads the whole file into memory) and sends an `ETag` so browsers can revalidate with `If-None-Match`. It performs **no** traversal protection — it opens whatever path you give it; use `static_file()` or `secure_join()` for untrusted paths.
 
 :::
 

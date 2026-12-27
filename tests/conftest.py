@@ -4,6 +4,7 @@ from oxapy import (
     get,
     post,
     static_file,
+    FileStreaming,
     Status,
     Response,
     Redirect,
@@ -150,6 +151,10 @@ def tpl_safe(request):
 
 
 def main(static_dir: Path):
+    @get("/stream")
+    def stream_handler(_request):
+        return FileStreaming(str(static_dir / "index.html"), content_type="text/html")
+
     template = templating.Template()
     template.register_function("_t", translate, pass_context=True)
     template.register_function("badge", badge, safe=True)
@@ -189,6 +194,7 @@ def main(static_dir: Path):
                     redirect_handler,
                     error_handler,
                     static_file("/static", str(static_dir)),
+                    stream_handler,
                 ]
             )
             .middleware(auth_middleware)

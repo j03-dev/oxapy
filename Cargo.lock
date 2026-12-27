@@ -1332,6 +1332,7 @@ dependencies = [
  "socket2",
  "tera",
  "tokio",
+ "tokio-util",
  "unicode-normalization",
  "url",
 ]
