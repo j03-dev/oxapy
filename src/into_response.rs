@@ -102,9 +102,16 @@ impl From<PyErr> for Response {
                 return Response::from(status)
                     .set_body(serde_json::json!({ "detail": detail }).to_string());
             } else {
-                // Log the full exception (including traceback) server-side,
+                // Log the full exception (including traceback) server-side
+                // unless diagnostics are explicitly disabled with DEBUG=false,
                 // but never leak internal details to the client.
-                value.display(py);
+                let debug = std::env::var("DEBUG")
+                    .ok()
+                    .and_then(|v| v.parse::<bool>().ok())
+                    .unwrap_or(true);
+                if debug {
+                    value.display(py);
+                }
                 "Internal Server Error".to_string()
             };
             Response::from(Status::INTERNAL_SERVER_ERROR)

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 use ahash::{HashMap, HashMapExt};
@@ -355,6 +356,7 @@ impl Request {
 pub enum RequestBuildError {
     BadRequest(String),
     PayloadTooLarge,
+    RequestTimeout,
 }
 
 impl From<RequestBuildError> for Response {
@@ -370,6 +372,12 @@ impl From<RequestBuildError> for Response {
                 let _ = response.insert_header("Connection", "close");
                 response
             }
+            RequestBuildError::RequestTimeout => {
+                let body = serde_json::json!({ "detail": "Request Timeout" }).to_string();
+                let mut response = Response::from(Status::REQUEST_TIMEOUT).set_body(body);
+                let _ = response.insert_header("Connection", "close");
+                response
+            }
         }
     }
 }
@@ -381,10 +389,12 @@ pub struct RequestBuilder {
     app_data: Option<Arc<Py<PyAny>>>,
     template: Option<Arc<Template>>,
     max_body_size: usize,
+    body_read_timeout: Duration,
     body: hyper::body::Incoming,
 }
 
 const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RequestBuilder {
     pub fn new(req: hyper::Request<hyper::body::Incoming>) -> Self {
@@ -398,6 +408,7 @@ impl RequestBuilder {
             app_data: None,
             template: None,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
     }
 
@@ -413,6 +424,11 @@ impl RequestBuilder {
 
     pub fn with_max_body_size(mut self, max_body_size: usize) -> Self {
         self.max_body_size = max_body_size;
+        self
+    }
+
+    pub fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
+        self.body_read_timeout = body_read_timeout;
         self
     }
 
@@ -436,7 +452,14 @@ impl RequestBuilder {
 
         let mut body = self.body;
         let mut buf: Vec<u8> = Vec::new();
-        while let Some(frame) = body.frame().await {
+        loop {
+            let next = match tokio::time::timeout(self.body_read_timeout, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => return Err(RequestBuildError::RequestTimeout),
+            };
+            let Some(frame) = next else {
+                break;
+            };
             let frame = frame
                 .map_err(|_| RequestBuildError::BadRequest("Failed to read request body".into()))?;
             if let Some(data) = frame.data_ref() {

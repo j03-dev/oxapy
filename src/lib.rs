@@ -4,12 +4,13 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cors::Cors;
 use exceptions::IntoPyException;
+use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
@@ -82,38 +83,114 @@ struct Context {
 }
 
 struct ShutDownSignal {
-    rx: tokio::sync::watch::Receiver<bool>,
+    rx: tokio::sync::watch::Receiver<u64>,
+    generation: u64,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
         // Install the Ctrl-C handler only once per process so that multiple
-        // HttpServer instances can be created in the same process.
-        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+        // HttpServer instances can be created in the same process. The sender
+        // stores an incrementing generation so every server sees each signal
+        // once and a server started after a previous shutdown still runs.
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
+        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
 
-        let tx = match SHUTDOWN.get() {
-            Some(tx) => tx,
-            None => {
-                let (tx, _rx) = tokio::sync::watch::channel(false);
+        {
+            let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if SHUTDOWN.get().is_none() {
+                let (tx, _rx) = tokio::sync::watch::channel(0u64);
                 let signal_tx = tx.clone();
                 ctrlc::set_handler(move || {
                     println!("\nShutting Down...");
-                    let _ = signal_tx.send(true);
+                    signal_tx.send_modify(|generation| {
+                        *generation = generation.wrapping_add(1);
+                    });
                 })
                 .into_py_exception()?;
                 let _ = SHUTDOWN.set(tx);
-                SHUTDOWN.get().expect("shutdown sender initialized")
             }
-        };
+        }
 
-        Ok(Self { rx: tx.subscribe() })
+        let tx = SHUTDOWN.get().expect("shutdown sender initialized");
+        let generation = *tx.borrow();
+        let rx = tx.subscribe();
+        Ok(Self { rx, generation })
     }
 
     async fn wait(&mut self) {
-        if *self.rx.borrow() {
+        if *self.rx.borrow_and_update() != self.generation {
             return;
         }
-        let _ = self.rx.changed().await;
+        loop {
+            if self.rx.changed().await.is_err() {
+                return;
+            }
+            if *self.rx.borrow_and_update() != self.generation {
+                return;
+            }
+        }
+    }
+}
+
+/// Tracks in-flight requests and the last activity time of a connection so an
+/// idle HTTP/2 (or HTTP/1 keep-alive) connection releases its admission permit.
+struct ConnectionActivity {
+    last_activity: Mutex<Instant>,
+    in_flight: AtomicUsize,
+}
+
+impl ConnectionActivity {
+    fn new() -> Self {
+        Self {
+            last_activity: Mutex::new(Instant::now()),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn enter(self: &Arc<Self>) -> ActivityGuard {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        ActivityGuard(Arc::clone(self))
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) == 0
+    }
+}
+
+struct ActivityGuard(Arc<ConnectionActivity>);
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
+async fn idle_timeout(activity: Arc<ConnectionActivity>, timeout: Duration) {
+    loop {
+        let remaining = if activity.is_idle() {
+            let elapsed = activity.idle_for();
+            if elapsed >= timeout {
+                return;
+            }
+            timeout.saturating_sub(elapsed)
+        } else {
+            timeout
+        };
+        tokio::time::sleep(remaining.max(Duration::from_millis(10))).await;
     }
 }
 
@@ -390,10 +467,11 @@ impl HttpServer {
         slf
     }
 
-    /// Set how long the server waits for a client to send request headers.
+    /// Set how long the server waits for a client to send request headers or
+    /// the next frame of a request body.
     ///
-    /// This also bounds idle keep-alive connections, which count toward
-    /// `max_connections` while they remain open.
+    /// This also bounds idle keep-alive and HTTP/2 connections, which count
+    /// toward `max_connections` while they remain open.
     ///
     /// Args:
     ///     seconds (int): Timeout in seconds. Default is 30.
@@ -603,37 +681,59 @@ impl HttpServer {
             // Keep the connection permit alive for the whole lifetime of the
             // connection, including keep-alive idle periods.
             let _permit = permit;
+            let timeout = ctx.header_read_timeout;
+            let activity = Arc::new(ConnectionActivity::new());
+            let service_activity = Arc::clone(&activity);
 
             let mut builder = auto::Builder::new(TokioExecutor::new());
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(ctx.header_read_timeout);
+                .header_read_timeout(timeout);
 
-            builder
-                .serve_connection(
-                    io,
-                    hyper::service::service_fn(move |req| {
-                        let ctx = ctx.clone();
-                        async move {
-                            match RequestBuilder::new(req)
-                                .with_app_data(&ctx.app_data)
-                                .with_template(&ctx.template)
-                                .with_max_body_size(ctx.max_body_size)
-                                .build()
-                                .await
-                            {
-                                Ok(request) => request.process(ctx).await,
-                                Err(err) => {
-                                    let response: Response = err.into();
-                                    response.try_into()
-                                }
+            let service = hyper::service::service_fn(move |req| {
+                let ctx = ctx.clone();
+                let activity = Arc::clone(&service_activity);
+                async move {
+                    // Hold the activity guard while the request is processed and
+                    // while its response body is being streamed, so an active
+                    // request is never cut off by the idle-connection timeout.
+                    let guard = activity.enter();
+                    let result = match RequestBuilder::new(req)
+                        .with_app_data(&ctx.app_data)
+                        .with_template(&ctx.template)
+                        .with_max_body_size(ctx.max_body_size)
+                        .with_body_read_timeout(ctx.header_read_timeout)
+                        .build()
+                        .await
+                    {
+                        Ok(request) => request.process(ctx).await,
+                        Err(err) => {
+                            let mut response: Response = err.into();
+                            if ctx.cors.is_some() {
+                                response = response
+                                    .apply_cors(&ctx.cors)
+                                    .unwrap_or_else(Response::from);
                             }
+                            response.try_into()
                         }
-                    }),
-                )
-                .await
-                .ok();
+                    };
+                    result.map(|response| {
+                        let (parts, body) = response.into_parts();
+                        let body = BodyExt::boxed(BodyExt::map_frame(body, move |frame| {
+                            let _ = &guard;
+                            frame
+                        }));
+                        hyper::Response::from_parts(parts, body)
+                    })
+                }
+            });
+
+            let connection = builder.serve_connection(io, service);
+            tokio::select! {
+                _ = connection => {}
+                _ = idle_timeout(activity, timeout) => {}
+            }
         });
     }
 
