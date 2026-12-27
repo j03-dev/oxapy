@@ -6,10 +6,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use cors::Cors;
 use exceptions::IntoPyException;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
 use middleware::MiddlewareChain;
@@ -55,6 +56,10 @@ mod templating;
 
 pyo3_stub_gen::define_stub_info_gatherer!(stub_info);
 
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct ProcessRequest {
     match_route: Option<OwnedMatchRoute>,
     middlewares: Option<Arc<[Middleware]>>,
@@ -72,6 +77,8 @@ struct Context {
     template: Option<Arc<Template>>,
     wrapper: Option<Arc<Py<PyAny>>>,
     cors: Option<Arc<Cors>>,
+    max_body_size: usize,
+    header_read_timeout: Duration,
 }
 
 struct ShutDownSignal {
@@ -153,6 +160,8 @@ struct HttpServer {
     is_async: bool,
     routers: Vec<Arc<Router>>,
     max_connections: Arc<Semaphore>,
+    max_body_size: usize,
+    header_read_timeout: Duration,
     template: Option<Arc<Template>>,
     running: Arc<AtomicBool>,
 }
@@ -211,7 +220,9 @@ impl HttpServer {
             cors: None,
             is_async: false,
             routers: Vec::new(),
-            max_connections: Arc::new(Semaphore::new(100)),
+            max_connections: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
             template: None,
             running: Arc::new(AtomicBool::new(true)),
         })
@@ -341,6 +352,47 @@ impl HttpServer {
     /// ```
     fn max_connections(mut slf: PyRefMut<'_, Self>, max_connections: usize) -> PyRefMut<'_, Self> {
         slf.max_connections = Arc::new(Semaphore::new(max_connections));
+        slf
+    }
+
+    /// Set the maximum allowed request body size in bytes.
+    ///
+    /// Requests whose body exceeds this limit are rejected with
+    /// `413 Payload Too Large`. The limit is enforced while the body is
+    /// streamed, so oversized chunked bodies are stopped as early as possible.
+    ///
+    /// Args:
+    ///     max_body_size (int): Maximum body size in bytes. Default is 10 MB (10485760).
+    ///
+    /// Returns:
+    ///     Self
+    ///
+    /// Example:
+    /// ```python
+    /// server.max_body_size(5 * 1024 * 1024)
+    /// ```
+    fn max_body_size(mut slf: PyRefMut<'_, Self>, max_body_size: usize) -> PyRefMut<'_, Self> {
+        slf.max_body_size = max_body_size;
+        slf
+    }
+
+    /// Set how long the server waits for a client to send request headers.
+    ///
+    /// This also bounds idle keep-alive connections, which count toward
+    /// `max_connections` while they remain open.
+    ///
+    /// Args:
+    ///     seconds (int): Timeout in seconds. Default is 30.
+    ///
+    /// Returns:
+    ///     Self
+    ///
+    /// Example:
+    /// ```python
+    /// server.header_read_timeout(15)
+    /// ```
+    fn header_read_timeout(mut slf: PyRefMut<'_, Self>, seconds: u64) -> PyRefMut<'_, Self> {
+        slf.header_read_timeout = Duration::from_secs(seconds.max(1));
         slf
     }
 
@@ -497,6 +549,8 @@ impl HttpServer {
             template: self.template.clone(),
             wrapper: self.wrapper.clone(),
             cors: self.cors.clone(),
+            max_body_size: self.max_body_size,
+            header_read_timeout: self.header_read_timeout,
         };
 
         self.spawn_connection_handler(listener, Arc::new(ctx)).await;
@@ -529,23 +583,38 @@ impl HttpServer {
     fn spawn_request_handler(
         io: hyper_util::rt::TokioIo<TcpStream>,
         ctx: Arc<Context>,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         tokio::spawn(async move {
-            auto::Builder::new(TokioExecutor::new())
+            // Keep the connection permit alive for the whole lifetime of the
+            // connection, including keep-alive idle periods.
+            let _permit = permit;
+
+            let mut builder = auto::Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(ctx.header_read_timeout);
+
+            builder
                 .serve_connection(
                     io,
                     hyper::service::service_fn(move |req| {
                         let ctx = ctx.clone();
                         async move {
-                            RequestBuilder::new(req)
+                            match RequestBuilder::new(req)
                                 .with_app_data(&ctx.app_data)
                                 .with_template(&ctx.template)
+                                .with_max_body_size(ctx.max_body_size)
                                 .build()
                                 .await
-                                .unwrap()
-                                .process(ctx)
-                                .await
+                            {
+                                Ok(request) => request.process(ctx).await,
+                                Err(err) => {
+                                    let response: Response = err.into();
+                                    response.try_into()
+                                }
+                            }
                         }
                     }),
                 )
