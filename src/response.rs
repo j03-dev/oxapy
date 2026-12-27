@@ -18,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use pyo3_stub_gen::derive::*;
 
-use crate::cors::Cors;
+use crate::cors::CorsConfig;
 use crate::{IntoPyException, Status, json};
 
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -281,9 +281,13 @@ impl Response {
         self
     }
 
-    pub(crate) fn apply_cors(mut self, cors: &Option<Arc<Cors>>) -> PyResult<Self> {
+    pub(crate) fn apply_cors(
+        mut self,
+        cors: &Option<Arc<CorsConfig>>,
+        origin: Option<&str>,
+    ) -> PyResult<Self> {
         if let Some(cors) = cors {
-            cors.apply_headers(&mut self)?;
+            cors.apply_headers(&mut self, origin)?;
         }
         Ok(self)
     }
