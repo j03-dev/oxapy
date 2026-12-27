@@ -1,6 +1,5 @@
 use std::convert::Infallible;
 use std::fs;
-use std::io::Read;
 use std::str::{self, FromStr};
 use std::sync::Arc;
 
@@ -17,6 +16,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use pyo3_stub_gen::derive::*;
+use tokio_util::io::ReaderStream;
 
 use crate::cors::CorsConfig;
 use crate::{IntoPyException, Status, json};
@@ -351,25 +351,25 @@ impl Redirect {
     }
 }
 
-struct ChunkIter {
-    file: fs::File,
+/// Build a streaming body that opens and reads the file asynchronously via
+/// `tokio::fs`, so file I/O never blocks Tokio worker threads.
+pub(crate) fn stream_file(
+    path: Arc<String>,
     buf_size: usize,
-}
-
-impl Iterator for ChunkIter {
-    type Item = Bytes;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut buf = vec![0; self.buf_size];
-        match self.file.read(&mut buf) {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some(Bytes::from(buf))
-            }
-            Err(_) => None,
-        }
-    }
+) -> Arc<dyn Fn() -> Body + Send + Sync> {
+    Arc::new(move || {
+        let path = Arc::clone(&path);
+        let buf_size = buf_size.max(1);
+        let stream = stream::once(async move { tokio::fs::File::open(&*path).await.ok() })
+            .filter_map(|file| async move { file })
+            .flat_map(move |file| ReaderStream::with_capacity(file, buf_size))
+            .filter_map(|chunk| async move {
+                chunk
+                    .ok()
+                    .map(|bytes| Ok::<_, Infallible>(Frame::data(bytes)))
+            });
+        BodyExt::boxed(StreamBody::new(Box::pin(stream)))
+    })
 }
 
 /// HTTP file streaming response for efficiently serving large files.
@@ -481,25 +481,27 @@ impl FileStreaming {
         status: Status,
         content_type: &str,
     ) -> PyResult<PyClassInitializer<Self>> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(pyo3::exceptions::PyIsADirectoryError::new_err(format!(
+                "{path} is not a regular file"
+            )));
+        }
         fs::File::open(path)?;
 
         let content_type: HeaderValue = content_type.parse().into_py_exception()?;
 
         let path = Arc::new(path.to_owned());
-        let make: Arc<dyn Fn() -> Body + Send + Sync> = {
-            let path = Arc::clone(&path);
-            Arc::new(move || {
-                let file =
-                    fs::File::open(&*path).expect("file existed at construction but vanished");
-                let chunk_iter = ChunkIter { file, buf_size };
-                let stream = stream::iter(chunk_iter).map(|b| Ok(Frame::data(b)));
-                BodyExt::boxed(StreamBody::new(Box::pin(stream)))
-            })
-        };
+        let make = stream_file(path, buf_size);
 
-        let mut headers = HeaderMap::with_capacity(2);
+        let mut headers = HeaderMap::with_capacity(3);
         headers.insert(CONTENT_TYPE, content_type);
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&metadata.len().to_string())
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+        );
 
         Ok(PyClassInitializer::from(Response {
             status,

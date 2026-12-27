@@ -4,12 +4,13 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cors::{Cors, CorsConfig};
-use exceptions::{BadRequestError, IntoPyException};
+use exceptions::{BadRequestError, ForbiddenError, IntoPyException, NotFoundError};
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -24,7 +25,7 @@ use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals, into_future
 use pyo3_stub_gen::derive::*;
 use regex::Regex;
 use request::{Request, RequestBuilder};
-use response::{FileStreaming, Redirect, Response};
+use response::{FileStreaming, Redirect, Response, ResponseBody, stream_file};
 use routing::*;
 use status::Status;
 use templating::Template;
@@ -913,11 +914,125 @@ fn static_file(path: &str, directory: &str) -> Route {
     todo!("dummy static_file function")
 }
 
+fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js" | "mjs") => "text/javascript",
+        Some("json") => "application/json",
+        Some("txt") => "text/plain",
+        Some("xml") => "application/xml",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("wasm") => "application/wasm",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("csv") => "text/csv",
+        Some("md") => "text/markdown",
+        Some("map") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+fn file_etag(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("\"{:x}-{:x}\"", metadata.len(), modified)
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let header = if_none_match.trim();
+    if header == "*" {
+        return true;
+    }
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == etag
+    })
+}
+
 #[gen_stub_pyfunction]
 #[pyfunction]
-fn send_file(path: &str) -> Response {
-    // the implementation of this function is in __init__.py
-    todo!("dummy send_file function")
+#[pyo3(signature=(path, request=None))]
+fn send_file(path: &str, request: Option<PyRef<'_, Request>>) -> PyResult<Response> {
+    let file_path = Path::new(path);
+    let metadata = std::fs::metadata(file_path)
+        .map_err(|_| PyErr::new::<NotFoundError, _>("Requested file not found"))?;
+
+    if !metadata.is_file() {
+        return Err(PyErr::new::<ForbiddenError, _>("Not a file"));
+    }
+
+    let etag = file_etag(&metadata);
+    let not_modified = request
+        .as_ref()
+        .and_then(|req| {
+            req.headers
+                .get(hyper::header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+        })
+        .is_some_and(|value| etag_matches(value, &etag));
+
+    if not_modified {
+        let mut response = Response::from(Status::NOT_MODIFIED);
+        response.headers.remove(hyper::header::CONTENT_TYPE);
+        response.insert_header("ETag", &etag)?;
+        response.insert_header("Cache-Control", "no-cache")?;
+        return Ok(response);
+    }
+
+    let mut headers = hyper::HeaderMap::with_capacity(4);
+    let content_type = guess_content_type(file_path);
+    headers.insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        hyper::header::CONTENT_LENGTH,
+        hyper::header::HeaderValue::from_str(&metadata.len().to_string())
+            .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
+    );
+    headers.insert(
+        hyper::header::ETAG,
+        hyper::header::HeaderValue::from_str(&etag)
+            .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
+    );
+    headers.insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+
+    let body = ResponseBody::Stream(stream_file(Arc::new(path.to_owned()), 64 * 1024));
+    Ok(Response {
+        status: Status::OK,
+        headers,
+        body,
+    })
 }
 
 #[gen_stub_pyfunction]

@@ -81,6 +81,11 @@ const sidebars: SidebarsConfig = {
           label: 'Server Configuration',
         },
         {type: 'doc', id: 'advanced/deployment', label: 'Deployment'},
+        {
+          type: 'doc',
+          id: 'advanced/sync-concurrency',
+          label: 'Sync Concurrency (Design)',
+        },
       ],
     },
     {
