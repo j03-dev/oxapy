@@ -4,8 +4,8 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use cors::Cors;
@@ -82,24 +82,38 @@ struct Context {
 }
 
 struct ShutDownSignal {
-    rx: Receiver<()>,
+    rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
-        let running = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = channel::<()>(1);
-        ctrlc::set_handler(move || {
-            println!("\nShutting Down...");
-            running.store(false, Ordering::SeqCst);
-            let _ = block_on(tx.send(()), None);
-        })
-        .into_py_exception()?;
-        Ok(Self { rx })
+        // Install the Ctrl-C handler only once per process so that multiple
+        // HttpServer instances can be created in the same process.
+        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+        let tx = match SHUTDOWN.get() {
+            Some(tx) => tx,
+            None => {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                let signal_tx = tx.clone();
+                ctrlc::set_handler(move || {
+                    println!("\nShutting Down...");
+                    let _ = signal_tx.send(true);
+                })
+                .into_py_exception()?;
+                let _ = SHUTDOWN.set(tx);
+                SHUTDOWN.get().expect("shutdown sender initialized")
+            }
+        };
+
+        Ok(Self { rx: tx.subscribe() })
     }
 
     async fn wait(&mut self) {
-        self.rx.recv().await;
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.changed().await;
     }
 }
 
