@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{
     Semaphore,
     mpsc::{Receiver, Sender, channel},
-    oneshot,
+    oneshot, watch,
 };
 use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
@@ -71,19 +71,17 @@ struct Context {
 }
 
 struct ShutDownSignal {
-    rx: tokio::sync::watch::Receiver<bool>,
+    rx: watch::Receiver<bool>,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
-        // Install the Ctrl-C handler only once per process so that multiple
-        // HttpServer instances can be created in the same process.
-        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+        static SHUTDOWN: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
         let tx = match SHUTDOWN.get() {
             Some(tx) => tx,
             None => {
-                let (tx, _rx) = tokio::sync::watch::channel(false);
+                let (tx, _rx) = watch::channel(false);
                 let signal_tx = tx.clone();
                 ctrlc::set_handler(move || {
                     println!("\nShutting Down...");
