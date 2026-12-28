@@ -706,8 +706,6 @@ impl HttpServer {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         tokio::spawn(async move {
-            // Keep the connection permit alive for the whole lifetime of the
-            // connection, including keep-alive idle periods.
             let _permit = permit;
             let timeout = ctx.header_read_timeout;
             let activity = Arc::new(ConnectionActivity::new());
@@ -723,15 +721,12 @@ impl HttpServer {
                 let ctx = ctx.clone();
                 let activity = Arc::clone(&service_activity);
                 async move {
-                    // Hold the activity guard while the request is processed and
-                    // while its response body is being streamed, so an active
-                    // request is never cut off by the idle-connection timeout.
-                    let guard = activity.enter();
+                    let activity_guard = activity.enter();
                     let result = Self::handle_connection_request(req, ctx).await;
                     result.map(|response| {
                         let (parts, body) = response.into_parts();
                         let body = BodyExt::boxed(BodyExt::map_frame(body, move |frame| {
-                            let _ = &guard;
+                            let _ = &activity_guard;
                             frame
                         }));
                         hyper::Response::from_parts(parts, body)
