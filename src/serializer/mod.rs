@@ -565,6 +565,7 @@ impl Serializer {
         let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
         {
+            // Release the cache mutex before building the schema, which calls into Python.
             let guard = cache(py).lock().into_py_exception()?;
             if let Some(validator) = guard.get(&key).and_then(|entry| entry.validator.clone()) {
                 return Ok(validator);
