@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt::Write;
 use std::fs;
 use std::str::{self, FromStr};
 use std::sync::Arc;
@@ -9,10 +10,10 @@ use hyper::StatusCode;
 use hyper::{
     HeaderMap,
     body::{Bytes, Frame},
-    header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, LOCATION},
+    header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, LOCATION},
     http::HeaderValue,
 };
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyIsADirectoryError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use pyo3_stub_gen::derive::*;
@@ -245,8 +246,6 @@ impl Response {
         secure: bool,
         samesite: &str,
     ) -> PyResult<()> {
-        use std::fmt::Write;
-
         let mut cookie_header = String::with_capacity(128);
         write!(
             cookie_header,
@@ -481,9 +480,9 @@ impl FileStreaming {
     ) -> PyResult<PyClassInitializer<Self>> {
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() {
-            return Err(pyo3::exceptions::PyIsADirectoryError::new_err(format!(
-                "{path} is not a regular file"
-            )));
+            let error_message = format!("{path} is not a regular file");
+            let error = PyIsADirectoryError::new_err(error_message);
+            return Err(error);
         }
         fs::File::open(path)?;
 
@@ -495,11 +494,9 @@ impl FileStreaming {
         let mut headers = HeaderMap::with_capacity(3);
         headers.insert(CONTENT_TYPE, content_type);
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&metadata.len().to_string())
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
-        );
+        let content_length = metadata.len().to_string();
+        let content_length = HeaderValue::from_str(&content_length).into_py_exception()?;
+        headers.insert(CONTENT_LENGTH, content_length);
 
         Ok(PyClassInitializer::from(Response {
             status,
