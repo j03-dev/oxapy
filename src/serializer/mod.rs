@@ -564,15 +564,14 @@ impl Serializer {
     ) -> PyResult<Arc<jsonschema::Validator>> {
         let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
-        {
-            // Release the cache mutex before building the schema, which calls into Python.
+        let cached_validator = {
             let guard = cache(py).lock().into_py_exception()?;
-            if let Some(validator) = guard.get(&key).and_then(|entry| entry.validator.clone()) {
-                return Ok(validator);
-            }
+            guard.get(&key).and_then(|entry| entry.validator.clone())
+        };
+        if let Some(validator) = cached_validator {
+            return Ok(validator);
         }
 
-        // Ensure the schema has been built (and inserted into the cache) first.
         Self::json_schema_value(cls, nullable, py)?;
 
         let mut guard = cache(py).lock().into_py_exception()?;
