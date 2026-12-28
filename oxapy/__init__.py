@@ -352,14 +352,19 @@ def _verify_csrf_token(secret: bytes, signed: str) -> str | None:
         return None
 
 
-def _is_valid_csrf_submission(secret: bytes, submitted: object, expected: str) -> bool:
+def _is_valid_csrf_submission(
+    secret: bytes,
+    submitted: object,
+    expected: str,
+) -> bool:
     if not isinstance(submitted, str):
         return False
     if hmac.compare_digest(submitted, expected):
         return True
-    # The cookie (and therefore the documented AJAX header) carries `token.signature`.
     verified = _verify_csrf_token(secret, submitted)
-    return verified is not None and hmac.compare_digest(verified, expected)
+    if verified is None:
+        return False
+    return hmac.compare_digest(verified, expected)
 
 
 class CsrfProtect:
