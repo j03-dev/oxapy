@@ -575,9 +575,10 @@ impl Serializer {
         Self::json_schema_value(cls, nullable, py)?;
 
         let mut guard = cache(py).lock().into_py_exception()?;
-        let entry = guard
-            .get_mut(&key)
-            .ok_or_else(|| PyException::new_err("serializer schema cache entry disappeared"))?;
+        let Some(entry) = guard.get_mut(&key) else {
+            let error = PyException::new_err("serializer schema cache entry disappeared");
+            return Err(error);
+        };
         if let Some(validator) = entry.validator.clone() {
             return Ok(validator);
         }
