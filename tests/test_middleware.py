@@ -4,7 +4,7 @@ import time
 import pytest
 import requests
 
-from oxapy import HttpServer, Router, get
+from oxapy import Oxapy, Router, get
 
 
 @get("/before")
@@ -46,7 +46,8 @@ def main():
         .middleware(mw_b)
         .routes([after_handler, after_param_handler])
     )
-    HttpServer(("127.0.0.1", 9996)).attach(router).run()
+    app = Oxapy(("127.0.0.1", 9996))
+    app.attach(router).run()
 
 
 @pytest.fixture(scope="module")
