@@ -24,7 +24,7 @@ use pyo3_async_runtimes::TaskLocals;
 use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals, into_future, scope};
 use pyo3_stub_gen::derive::*;
 use regex::Regex;
-use request::{Request, RequestBuilder};
+use request::{DEFAULT_MAX_BODY_SIZE, Request, RequestBuilder};
 use response::{FileStreaming, Redirect, Response};
 use routing::*;
 use status::Status;
@@ -58,7 +58,6 @@ mod templating;
 pyo3_stub_gen::define_stub_info_gatherer!(stub_info);
 
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ProcessRequest {
@@ -645,7 +644,7 @@ impl HttpServer {
             header_read_timeout: self.header_read_timeout,
         };
 
-        self.spawn_connection_handler(listener, Arc::new(ctx)).await;
+        let accept_handle = self.spawn_connection_handler(listener, Arc::new(ctx)).await;
 
         let locals = if self.is_async {
             Some(Python::attach(get_current_locals)?)
@@ -653,11 +652,19 @@ impl HttpServer {
             None
         };
 
-        self.process_requests(locals, shutdown, request_receiver)
-            .await
+        let result = self
+            .process_requests(locals, shutdown, request_receiver)
+            .await;
+        accept_handle.abort();
+        let _ = accept_handle.await;
+        result
     }
 
-    async fn spawn_connection_handler(&self, listener: TcpListener, ctx: Arc<Context>) {
+    async fn spawn_connection_handler(
+        &self,
+        listener: TcpListener,
+        ctx: Arc<Context>,
+    ) -> tokio::task::JoinHandle<()> {
         let running = self.running.clone();
         let max_connection = self.max_connections.clone();
         tokio::spawn(async move {
@@ -669,7 +676,32 @@ impl HttpServer {
                     Self::spawn_request_handler(io, ctx.clone(), permit);
                 }
             }
-        });
+        })
+    }
+
+    async fn handle_connection_request(
+        req: hyper::Request<hyper::body::Incoming>,
+        ctx: Arc<Context>,
+    ) -> Result<hyper::Response<response::Body>, hyper::http::Error> {
+        match RequestBuilder::new(req)
+            .with_app_data(&ctx.app_data)
+            .with_template(&ctx.template)
+            .with_max_body_size(ctx.max_body_size)
+            .with_body_read_timeout(ctx.header_read_timeout)
+            .build()
+            .await
+        {
+            Ok(request) => request.process(ctx).await,
+            Err(err) => {
+                let mut response: Response = err.into();
+                if ctx.cors.is_some() {
+                    response = response
+                        .apply_cors(&ctx.cors)
+                        .unwrap_or_else(Response::from);
+                }
+                response.try_into()
+            }
+        }
     }
 
     fn spawn_request_handler(
@@ -699,25 +731,7 @@ impl HttpServer {
                     // while its response body is being streamed, so an active
                     // request is never cut off by the idle-connection timeout.
                     let guard = activity.enter();
-                    let result = match RequestBuilder::new(req)
-                        .with_app_data(&ctx.app_data)
-                        .with_template(&ctx.template)
-                        .with_max_body_size(ctx.max_body_size)
-                        .with_body_read_timeout(ctx.header_read_timeout)
-                        .build()
-                        .await
-                    {
-                        Ok(request) => request.process(ctx).await,
-                        Err(err) => {
-                            let mut response: Response = err.into();
-                            if ctx.cors.is_some() {
-                                response = response
-                                    .apply_cors(&ctx.cors)
-                                    .unwrap_or_else(Response::from);
-                            }
-                            response.try_into()
-                        }
-                    };
+                    let result = Self::handle_connection_request(req, ctx).await;
                     result.map(|response| {
                         let (parts, body) = response.into_parts();
                         let body = BodyExt::boxed(BodyExt::map_frame(body, move |frame| {
