@@ -1,6 +1,8 @@
+use hyper::header::{HeaderValue, VARY};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::*;
 
+use crate::IntoPyException;
 use crate::response::Response;
 
 /// Cross-Origin Resource Sharing (CORS) configuration.
@@ -16,9 +18,9 @@ use crate::response::Response;
 ///
 /// Example:
 /// ```python
-/// from oxapy import HttpServer, Cors
+/// from oxapy import Oxapy, Cors
 ///
-/// app = HttpServer(("127.0.0.1", 8000))
+/// app = Oxapy(("127.0.0.1", 8000))
 ///
 /// # Set up CORS with custom configuration
 /// cors = Cors()
@@ -139,9 +141,6 @@ impl CorsConfig {
     ) -> PyResult<()> {
         let wildcard = self.origins.iter().any(|o| o == "*");
 
-        // `Access-Control-Allow-Origin` must contain a single origin (or `*`).
-        // `*` is not valid together with credentials, so in that case we echo
-        // the request origin instead.
         let allow_origin: Option<String> = if wildcard && !self.allow_credentials {
             Some("*".to_string())
         } else {
@@ -149,25 +148,17 @@ impl CorsConfig {
                 Some(origin) if wildcard || self.origins.iter().any(|o| o == origin) => {
                     Some(origin.to_string())
                 }
-                None if wildcard => {
-                    // Non-CORS request (no Origin header): keep a valid header
-                    // for backwards compatibility.
-                    Some("*".to_string())
-                }
+                None if wildcard => Some("*".to_string()),
                 _ => None,
             }
         };
 
         if let Some(origin) = allow_origin {
             response.insert_header("Access-Control-Allow-Origin", &origin)?;
-            if origin != "*" {
-                self.append_vary_origin(response)?;
-            } else if !wildcard || self.origins.len() > 1 {
+            if origin != "*" || !wildcard || self.origins.len() > 1 {
                 self.append_vary_origin(response)?;
             }
         } else if !wildcard {
-            // The response varies by Origin even when this origin is rejected,
-            // so shared caches don't serve it to an allowed origin.
             self.append_vary_origin(response)?;
         }
 
@@ -181,24 +172,19 @@ impl CorsConfig {
     }
 
     fn append_vary_origin(&self, response: &mut Response) -> PyResult<()> {
-        use hyper::header::{HeaderValue, VARY};
-
-        if let Some(existing) = response.headers.get(VARY) {
-            if let Ok(value) = existing.to_str() {
-                if value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("origin"))
-                {
-                    return Ok(());
-                }
-                let combined = format!("{value}, Origin");
-                response.headers.insert(
-                    VARY,
-                    HeaderValue::from_str(&combined)
-                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
-                );
+        if let Some(existing) = response.headers.get(VARY)
+            && let Ok(value) = existing.to_str()
+        {
+            if value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            {
                 return Ok(());
             }
+            let combined = format!("{value}, Origin");
+            let header_value = HeaderValue::from_str(&combined).into_py_exception()?;
+            response.headers.insert(VARY, header_value);
+            return Ok(());
         }
         response.insert_header("Vary", "Origin")?;
         Ok(())
