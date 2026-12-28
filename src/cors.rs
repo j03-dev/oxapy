@@ -160,9 +160,7 @@ impl CorsConfig {
 
         if let Some(origin) = allow_origin {
             response.insert_header("Access-Control-Allow-Origin", &origin)?;
-            if origin != "*" {
-                self.append_vary_origin(response)?;
-            } else if !wildcard || self.origins.len() > 1 {
+            if origin != "*" || !wildcard || self.origins.len() > 1 {
                 self.append_vary_origin(response)?;
             }
         } else if !wildcard {
@@ -183,22 +181,22 @@ impl CorsConfig {
     fn append_vary_origin(&self, response: &mut Response) -> PyResult<()> {
         use hyper::header::{HeaderValue, VARY};
 
-        if let Some(existing) = response.headers.get(VARY) {
-            if let Ok(value) = existing.to_str() {
-                if value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("origin"))
-                {
-                    return Ok(());
-                }
-                let combined = format!("{value}, Origin");
-                response.headers.insert(
-                    VARY,
-                    HeaderValue::from_str(&combined)
-                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
-                );
+        if let Some(existing) = response.headers.get(VARY)
+            && let Ok(value) = existing.to_str()
+        {
+            if value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            {
                 return Ok(());
             }
+            let combined = format!("{value}, Origin");
+            response.headers.insert(
+                VARY,
+                HeaderValue::from_str(&combined)
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+            );
+            return Ok(());
         }
         response.insert_header("Vary", "Origin")?;
         Ok(())
