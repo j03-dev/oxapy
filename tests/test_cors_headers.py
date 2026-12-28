@@ -4,7 +4,7 @@ import time
 import pytest
 import requests
 
-from oxapy import Cors, HttpServer, Router, get
+from oxapy import Cors, Oxapy, Router, get
 
 
 @get("/ping")
@@ -16,7 +16,10 @@ def _serve(port, origins, allow_credentials):
     cors = Cors()
     cors.origins = origins
     cors.allow_credentials = allow_credentials
-    HttpServer(("127.0.0.1", port)).cors(cors).attach(Router().route(ping)).run()
+    app = Oxapy(("127.0.0.1", port))
+    app.cors(cors)
+    router = Router().route(ping)
+    app.attach(router).run()
 
 
 @pytest.fixture(scope="module")
