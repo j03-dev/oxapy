@@ -57,7 +57,6 @@ def test_schema_cache_distinguishes_same_named_classes_in_different_modules():
 
     b = UserB('{"age": 42}')
     b.is_valid()
-    # A collision with module_a's schema would have rejected "age".
     assert b.validated_data["age"] == 42
 
     with pytest.raises(serializer.ValidationException):

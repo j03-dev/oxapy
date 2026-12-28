@@ -564,20 +564,21 @@ impl Serializer {
     ) -> PyResult<Arc<jsonschema::Validator>> {
         let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
-        {
+        let cached_validator = {
             let guard = cache(py).lock().into_py_exception()?;
-            if let Some(validator) = guard.get(&key).and_then(|entry| entry.validator.clone()) {
-                return Ok(validator);
-            }
+            guard.get(&key).and_then(|entry| entry.validator.clone())
+        };
+        if let Some(validator) = cached_validator {
+            return Ok(validator);
         }
 
-        // Ensure the schema has been built (and inserted into the cache) first.
         Self::json_schema_value(cls, nullable, py)?;
 
         let mut guard = cache(py).lock().into_py_exception()?;
-        let entry = guard
-            .get_mut(&key)
-            .ok_or_else(|| PyException::new_err("serializer schema cache entry disappeared"))?;
+        let Some(entry) = guard.get_mut(&key) else {
+            let error = PyException::new_err("serializer schema cache entry disappeared");
+            return Err(error);
+        };
         if let Some(validator) = entry.validator.clone() {
             return Ok(validator);
         }
