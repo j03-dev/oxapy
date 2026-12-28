@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use cors::{Cors, CorsConfig};
 use exceptions::{BadRequestError, ForbiddenError, IntoPyException, NotFoundError};
 use http_body_util::BodyExt;
+use hyper::header::ORIGIN;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
@@ -24,7 +25,7 @@ use pyo3_async_runtimes::TaskLocals;
 use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals, into_future, scope};
 use pyo3_stub_gen::derive::*;
 use regex::Regex;
-use request::{Request, RequestBuilder};
+use request::{DEFAULT_MAX_BODY_SIZE, Request, RequestBuilder};
 use response::{FileStreaming, Redirect, Response, ResponseBody, stream_file};
 use routing::*;
 use status::Status;
@@ -33,7 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{
     Semaphore,
     mpsc::{Receiver, Sender, channel},
-    oneshot,
+    oneshot, watch,
 };
 use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
@@ -56,7 +57,6 @@ mod templating;
 pyo3_stub_gen::define_stub_info_gatherer!(stub_info);
 
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ProcessRequest {
@@ -80,23 +80,19 @@ struct Context {
 }
 
 struct ShutDownSignal {
-    rx: tokio::sync::watch::Receiver<u64>,
+    rx: watch::Receiver<u64>,
     generation: u64,
 }
 
 impl ShutDownSignal {
     fn new() -> PyResult<Self> {
-        // Install the Ctrl-C handler only once per process so that multiple
-        // HttpServer instances can be created in the same process. The sender
-        // stores an incrementing generation so every server sees each signal
-        // once and a server started after a previous shutdown still runs.
         static INIT_LOCK: Mutex<()> = Mutex::new(());
-        static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+        static SHUTDOWN: OnceLock<watch::Sender<u64>> = OnceLock::new();
 
         {
             let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if SHUTDOWN.get().is_none() {
-                let (tx, _rx) = tokio::sync::watch::channel(0u64);
+                let (tx, _rx) = watch::channel(0u64);
                 let signal_tx = tx.clone();
                 ctrlc::set_handler(move || {
                     println!("\nShutting Down...");
@@ -642,7 +638,7 @@ impl HttpServer {
             header_read_timeout: self.header_read_timeout,
         };
 
-        self.spawn_connection_handler(listener, Arc::new(ctx)).await;
+        let accept_handle = self.spawn_connection_handler(listener, Arc::new(ctx)).await;
 
         let locals = if self.is_async {
             Some(Python::attach(get_current_locals)?)
@@ -650,11 +646,19 @@ impl HttpServer {
             None
         };
 
-        self.process_requests(locals, shutdown, request_receiver)
-            .await
+        let result = self
+            .process_requests(locals, shutdown, request_receiver)
+            .await;
+        accept_handle.abort();
+        let _ = accept_handle.await;
+        result
     }
 
-    async fn spawn_connection_handler(&self, listener: TcpListener, ctx: Arc<Context>) {
+    async fn spawn_connection_handler(
+        &self,
+        listener: TcpListener,
+        ctx: Arc<Context>,
+    ) -> tokio::task::JoinHandle<()> {
         let running = self.running.clone();
         let max_connection = self.max_connections.clone();
         tokio::spawn(async move {
@@ -666,7 +670,38 @@ impl HttpServer {
                     Self::spawn_request_handler(io, ctx.clone(), permit);
                 }
             }
-        });
+        })
+    }
+
+    async fn handle_connection_request(
+        req: hyper::Request<hyper::body::Incoming>,
+        ctx: Arc<Context>,
+    ) -> Result<hyper::Response<response::Body>, hyper::http::Error> {
+        let origin = req
+            .headers()
+            .get(ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        match RequestBuilder::new(req)
+            .with_app_data(&ctx.app_data)
+            .with_template(&ctx.template)
+            .with_max_body_size(ctx.max_body_size)
+            .with_body_read_timeout(ctx.header_read_timeout)
+            .build()
+            .await
+        {
+            Ok(request) => request.process(ctx).await,
+            Err(err) => {
+                let mut response: Response = err.into();
+                if ctx.cors.is_some() {
+                    response = response
+                        .apply_cors(&ctx.cors, origin.as_deref())
+                        .unwrap_or_else(Response::from);
+                }
+                response.try_into()
+            }
+        }
     }
 
     fn spawn_request_handler(
@@ -675,8 +710,6 @@ impl HttpServer {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         tokio::spawn(async move {
-            // Keep the connection permit alive for the whole lifetime of the
-            // connection, including keep-alive idle periods.
             let _permit = permit;
             let timeout = ctx.header_read_timeout;
             let activity = Arc::new(ConnectionActivity::new());
@@ -692,38 +725,12 @@ impl HttpServer {
                 let ctx = ctx.clone();
                 let activity = Arc::clone(&service_activity);
                 async move {
-                    // Hold the activity guard while the request is processed and
-                    // while its response body is being streamed, so an active
-                    // request is never cut off by the idle-connection timeout.
-                    let guard = activity.enter();
-                    let origin = req
-                        .headers()
-                        .get(hyper::header::ORIGIN)
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    let result = match RequestBuilder::new(req)
-                        .with_app_data(&ctx.app_data)
-                        .with_template(&ctx.template)
-                        .with_max_body_size(ctx.max_body_size)
-                        .with_body_read_timeout(ctx.header_read_timeout)
-                        .build()
-                        .await
-                    {
-                        Ok(request) => request.process(ctx).await,
-                        Err(err) => {
-                            let mut response: Response = err.into();
-                            if ctx.cors.is_some() {
-                                response = response
-                                    .apply_cors(&ctx.cors, origin.as_deref())
-                                    .unwrap_or_else(Response::from);
-                            }
-                            response.try_into()
-                        }
-                    };
+                    let activity_guard = activity.enter();
+                    let result = Self::handle_connection_request(req, ctx).await;
                     result.map(|response| {
                         let (parts, body) = response.into_parts();
                         let body = BodyExt::boxed(BodyExt::map_frame(body, move |frame| {
-                            let _ = &guard;
+                            let _ = &activity_guard;
                             frame
                         }));
                         hyper::Response::from_parts(parts, body)

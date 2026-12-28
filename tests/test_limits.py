@@ -5,14 +5,12 @@ import time
 import pytest
 import requests
 
-from oxapy import Cors, HttpServer, Router, get, post
+from oxapy import Cors, Oxapy, Router, get, post
 
 MAX_BODY_SIZE = 1024
 
 
 def close_get(url, **kwargs):
-    # Avoid leaving keep-alive connections around between tests: they count
-    # toward max_connections until the server closes them.
     headers = dict(kwargs.pop("headers", {}) or {})
     headers["Connection"] = "close"
     return requests.get(url, headers=headers, **kwargs)
@@ -34,15 +32,13 @@ def upload_handler(request):
 
 
 def main():
-    (
-        HttpServer(("127.0.0.1", 9998))
-        .max_connections(2)
-        .max_body_size(MAX_BODY_SIZE)
-        .header_read_timeout(1)
-        .cors(Cors())
-        .attach(Router().routes([body_handler, boom_handler, upload_handler]))
-        .run()
-    )
+    app = Oxapy(("127.0.0.1", 9998))
+    app.max_connections(2)
+    app.max_body_size(MAX_BODY_SIZE)
+    app.header_read_timeout(1)
+    app.cors(Cors())
+    router = Router().routes([body_handler, boom_handler, upload_handler])
+    app.attach(router).run()
 
 
 @pytest.fixture(scope="module")
@@ -60,7 +56,6 @@ def limited_server():
             pass
         time.sleep(0.05)
     yield base
-    # Give the server a moment to finish any pending connection cleanup.
     time.sleep(0.1)
 
 
@@ -87,7 +82,6 @@ def test_content_length_over_limit_returns_413(limited_server):
     assert res.headers.get("connection", "").lower() == "close"
     assert res.headers.get("access-control-allow-origin") == "*"
 
-    # Server remains healthy after rejecting the request.
     ok = close_get(f"{limited_server}/boom")
     assert ok.status_code == 500
 
@@ -136,31 +130,26 @@ def test_internal_error_hides_details(limited_server):
 
 
 def test_max_connections_is_enforced_and_header_timeout_frees_slots(limited_server):
-    # Occupy both connection slots with sockets that never send a request.
-    held = []
+    held_sockets = []
     try:
         for _ in range(2):
             sock = socket.create_connection(("127.0.0.1", 9998), timeout=2)
-            held.append(sock)
+            held_sockets.append(sock)
         time.sleep(0.05)
 
-        # With the limit reached, a new request must not be served immediately.
         with pytest.raises(requests.exceptions.Timeout):
             close_get(f"{limited_server}/boom", timeout=0.3)
 
-        # After the header read timeout, the server closes the idle
-        # connections and releases their slots even though the client sockets
-        # remain open.
         time.sleep(1.5)
         res = close_get(f"{limited_server}/boom", timeout=2)
         assert res.status_code == 500
     finally:
-        for sock in held:
+        for sock in held_sockets:
             sock.close()
 
 
 def test_stalled_request_body_times_out_and_frees_slots(limited_server):
-    held = []
+    held_sockets = []
     try:
         for _ in range(2):
             sock = socket.create_connection(("127.0.0.1", 9998), timeout=3)
@@ -171,16 +160,13 @@ def test_stalled_request_body_times_out_and_frees_slots(limited_server):
                 b"Content-Length: 10\r\n"
                 b"\r\n"
             )
-            held.append(sock)
+            held_sockets.append(sock)
         time.sleep(0.05)
 
-        # Both permits are held while the bodies are still incomplete.
         with pytest.raises(requests.exceptions.Timeout):
             close_get(f"{limited_server}/boom", timeout=0.3)
 
-        # The server times out each stalled body with 408 and closes the
-        # connection, while the client sockets are still open.
-        for sock in held:
+        for sock in held_sockets:
             sock.settimeout(3)
             data = b""
             while True:
@@ -193,35 +179,34 @@ def test_stalled_request_body_times_out_and_frees_slots(limited_server):
         res = close_get(f"{limited_server}/boom", timeout=2)
         assert res.status_code == 500
     finally:
-        for sock in held:
+        for sock in held_sockets:
             sock.close()
 
 
 def test_idle_http2_connection_times_out_and_frees_slots(limited_server):
-    h2_preface = (
+    http2_preface = (
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
         b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
     )
-    held = []
+    settings_frame_type = b"\x04"
+    held_sockets = []
     try:
         for _ in range(2):
             sock = socket.create_connection(("127.0.0.1", 9998), timeout=3)
-            sock.sendall(h2_preface)
+            sock.sendall(http2_preface)
             sock.settimeout(2)
             settings = sock.recv(64)
-            assert settings[3:4] == b"\x04"  # HTTP/2 SETTINGS frame
-            held.append(sock)
+            assert settings[3:4] == settings_frame_type
+            held_sockets.append(sock)
 
         with pytest.raises(requests.exceptions.Timeout):
             close_get(f"{limited_server}/boom", timeout=0.25)
 
-        # The idle HTTP/2 connections are closed by the server timeout, freeing
-        # their permits while the client sockets remain open.
         time.sleep(1.5)
         res = close_get(f"{limited_server}/boom", timeout=2)
         assert res.status_code == 500
     finally:
-        for sock in held:
+        for sock in held_sockets:
             sock.close()
 
 

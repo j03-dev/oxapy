@@ -90,7 +90,7 @@ impl From<Status> for Response {
 impl From<PyErr> for Response {
     fn from(value: PyErr) -> Self {
         Python::attach(|py| {
-            let detail = if value.is_instance_of::<ClientError>(py) {
+            if value.is_instance_of::<ClientError>(py) {
                 let status = match value.is_instance_of::<UnauthorizedError>(py) {
                     true => Status::UNAUTHORIZED,
                     false if value.is_instance_of::<ForbiddenError>(py) => Status::FORBIDDEN,
@@ -101,21 +101,17 @@ impl From<PyErr> for Response {
                 let detail = value.value(py).to_string();
                 return Response::from(status)
                     .set_body(serde_json::json!({ "detail": detail }).to_string());
-            } else {
-                // Log the full exception (including traceback) server-side
-                // unless diagnostics are explicitly disabled with DEBUG=false,
-                // but never leak internal details to the client.
-                let debug = std::env::var("DEBUG")
-                    .ok()
-                    .and_then(|v| v.parse::<bool>().ok())
-                    .unwrap_or(true);
-                if debug {
-                    value.display(py);
-                }
-                "Internal Server Error".to_string()
-            };
-            Response::from(Status::INTERNAL_SERVER_ERROR)
-                .set_body(serde_json::json!({ "detail": detail }).to_string())
+            }
+
+            let debug_enabled = std::env::var("DEBUG")
+                .ok()
+                .and_then(|v| v.parse::<bool>().ok())
+                .unwrap_or(true);
+            if debug_enabled {
+                value.display(py);
+            }
+            let body = serde_json::json!({ "detail": "Internal Server Error" }).to_string();
+            Response::from(Status::INTERNAL_SERVER_ERROR).set_body(body)
         })
     }
 }

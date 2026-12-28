@@ -395,7 +395,7 @@ pub struct RequestBuilder {
     body: hyper::body::Incoming,
 }
 
-const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RequestBuilder {
