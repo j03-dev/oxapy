@@ -12,6 +12,11 @@ def before_handler(request):
     return {"trace": getattr(request, "trace", None)}
 
 
+@get("/after-a")
+def after_a_handler(request):
+    return {"trace": request.trace}
+
+
 @get("/after")
 def after_handler(request):
     return {"trace": request.trace}
@@ -37,6 +42,7 @@ def main():
         Router()
         .route(before_handler)
         .middleware(mw_a)
+        .route(after_a_handler)
         .middleware(mw_b)
         .routes([after_handler, after_param_handler])
     )
@@ -62,6 +68,12 @@ def test_route_registered_before_middleware_has_no_middleware(middleware_server)
     res = requests.get(f"{middleware_server}/before")
     assert res.status_code == 200
     assert res.json()["trace"] is None
+
+
+def test_route_between_middlewares_only_runs_preceding_middleware(middleware_server):
+    res = requests.get(f"{middleware_server}/after-a")
+    assert res.status_code == 200
+    assert res.json()["trace"] == ["a"]
 
 
 def test_middleware_runs_in_registration_order(middleware_server):
