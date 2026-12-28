@@ -356,16 +356,17 @@ pub(crate) fn stream_file(
     Arc::new(move || {
         let path = Arc::clone(&path);
         let buf_size = buf_size.max(1);
-        let stream = stream::once(async move { tokio::fs::File::open(&*path).await.ok() })
+        let open_file = async move { tokio::fs::File::open(&*path).await.ok() };
+        let file_stream = stream::once(open_file);
+        let chunk_stream = file_stream
             .filter_map(|file| async move { file })
             .flat_map(move |file| ReaderStream::with_capacity(file, buf_size))
-            // End the stream on I/O errors, matching the previous ChunkIter behavior.
             .filter_map(|chunk| async move {
                 chunk
                     .ok()
                     .map(|bytes| Ok::<_, Infallible>(Frame::data(bytes)))
             });
-        BodyExt::boxed(StreamBody::new(Box::pin(stream)))
+        BodyExt::boxed(StreamBody::new(Box::pin(chunk_stream)))
     })
 }
 

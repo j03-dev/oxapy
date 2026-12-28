@@ -11,6 +11,10 @@ use std::time::UNIX_EPOCH;
 
 use cors::Cors;
 use exceptions::{ForbiddenError, IntoPyException, NotFoundError};
+use hyper::{
+    HeaderMap,
+    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_NONE_MATCH},
+};
 use hyper_util::rt::TokioExecutor;
 use hyper_util::server::conn::auto;
 use into_response::convert_to_response;
@@ -810,30 +814,28 @@ fn send_file(path: &str, request: Option<PyRef<'_, Request>>) -> PyResult<Respon
         .as_ref()
         .and_then(|req| {
             req.headers
-                .get(hyper::header::IF_NONE_MATCH)
+                .get(IF_NONE_MATCH)
                 .and_then(|value| value.to_str().ok())
         })
         .is_some_and(|value| etag_matches(value, &etag));
 
     let mut response = if not_modified {
         let mut resp = Response::from(Status::NOT_MODIFIED);
-        resp.headers.remove(hyper::header::CONTENT_TYPE);
+        resp.headers.remove(CONTENT_TYPE);
         resp
     } else {
-        let mut headers = hyper::HeaderMap::with_capacity(4);
-        headers.insert(
-            hyper::header::CONTENT_TYPE,
-            hyper::header::HeaderValue::from_static(guess_content_type(file_path)),
-        );
-        headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            hyper::header::HeaderValue::from_str(&metadata.len().to_string())
-                .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
-        );
+        let mut headers = HeaderMap::with_capacity(4);
+        let content_type = HeaderValue::from_static(guess_content_type(file_path));
+        headers.insert(CONTENT_TYPE, content_type);
+        let content_length = metadata.len().to_string();
+        let content_length = HeaderValue::from_str(&content_length)
+            .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?;
+        headers.insert(CONTENT_LENGTH, content_length);
+        let file_stream = stream_file(Arc::new(path.to_owned()), 64 * 1024);
         Response {
             status: Status::OK,
             headers,
-            body: ResponseBody::Stream(stream_file(Arc::new(path.to_owned()), 64 * 1024)),
+            body: ResponseBody::Stream(file_stream),
         }
     };
 
