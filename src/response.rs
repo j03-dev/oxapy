@@ -359,6 +359,7 @@ pub(crate) fn stream_file(
         let stream = stream::once(async move { tokio::fs::File::open(&*path).await.ok() })
             .filter_map(|file| async move { file })
             .flat_map(move |file| ReaderStream::with_capacity(file, buf_size))
+            // End the stream on I/O errors, matching the previous ChunkIter behavior.
             .filter_map(|chunk| async move {
                 chunk
                     .ok()

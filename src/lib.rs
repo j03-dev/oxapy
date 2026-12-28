@@ -815,41 +815,31 @@ fn send_file(path: &str, request: Option<PyRef<'_, Request>>) -> PyResult<Respon
         })
         .is_some_and(|value| etag_matches(value, &etag));
 
-    if not_modified {
-        let mut response = Response::from(Status::NOT_MODIFIED);
-        response.headers.remove(hyper::header::CONTENT_TYPE);
-        response.insert_header("ETag", &etag)?;
-        response.insert_header("Cache-Control", "no-cache")?;
-        return Ok(response);
-    }
+    let mut response = if not_modified {
+        let mut resp = Response::from(Status::NOT_MODIFIED);
+        resp.headers.remove(hyper::header::CONTENT_TYPE);
+        resp
+    } else {
+        let mut headers = hyper::HeaderMap::with_capacity(4);
+        headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static(guess_content_type(file_path)),
+        );
+        headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from_str(&metadata.len().to_string())
+                .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
+        );
+        Response {
+            status: Status::OK,
+            headers,
+            body: ResponseBody::Stream(stream_file(Arc::new(path.to_owned()), 64 * 1024)),
+        }
+    };
 
-    let mut headers = hyper::HeaderMap::with_capacity(4);
-    let content_type = guess_content_type(file_path);
-    headers.insert(
-        hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static(content_type),
-    );
-    headers.insert(
-        hyper::header::CONTENT_LENGTH,
-        hyper::header::HeaderValue::from_str(&metadata.len().to_string())
-            .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
-    );
-    headers.insert(
-        hyper::header::ETAG,
-        hyper::header::HeaderValue::from_str(&etag)
-            .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()))?,
-    );
-    headers.insert(
-        hyper::header::CACHE_CONTROL,
-        hyper::header::HeaderValue::from_static("no-cache"),
-    );
-
-    let body = ResponseBody::Stream(stream_file(Arc::new(path.to_owned()), 64 * 1024));
-    Ok(Response {
-        status: Status::OK,
-        headers,
-        body,
-    })
+    response.insert_header("ETag", &etag)?;
+    response.insert_header("Cache-Control", "no-cache")?;
+    Ok(response)
 }
 
 #[gen_stub_pyfunction]
