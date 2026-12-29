@@ -1,3 +1,4 @@
+import inspect
 import os
 import secrets
 import threading
@@ -313,22 +314,35 @@ class Session:
         request.session = session_data
         initial_state = json.dumps(session_data)
 
-        response = convert_to_response(next(request, **kwargs))
+        def finalize(result):
+            response = convert_to_response(result)
 
-        current_state = json.dumps(request.session)
-        if current_state != initial_state:
-            signed_cookie = _sign_session(self.secret, self.max_age, request.session)
+            current_state = json.dumps(request.session)
+            if current_state != initial_state:
+                signed_cookie = _sign_session(
+                    self.secret, self.max_age, request.session
+                )
 
-            response.set_cookie(
-                name="session",
-                value=signed_cookie,
-                httponly=True,
-                secure=True,
-                samesite=self.samesite,
-                max_age=self.max_age,
-            )
+                response.set_cookie(
+                    name="session",
+                    value=signed_cookie,
+                    httponly=True,
+                    secure=True,
+                    samesite=self.samesite,
+                    max_age=self.max_age,
+                )
 
-        return response
+            return response
+
+        result = next(request, **kwargs)
+        if inspect.isawaitable(result):
+
+            async def await_result():
+                return finalize(await result)
+
+            return await_result()
+
+        return finalize(result)
 
 
 def _generate_csrf_token(length: int = 32) -> str:
@@ -475,9 +489,7 @@ class CsrfProtect:
 
         request.csrf_token = token
 
-        if request.method.upper() in self.safe_methods:
-            response = convert_to_response(next(request, **kwargs))
-        else:
+        if request.method.upper() not in self.safe_methods:
             submitted = request.headers.get(self.header_name)
             if not submitted and self.field_name in request.form:
                 submitted = request.form[self.field_name]
@@ -492,17 +504,26 @@ class CsrfProtect:
             if not _is_valid_csrf_submission(self.secret, submitted, token):
                 raise exceptions.ForbiddenError("CSRF token missing or invalid")
 
-            response = convert_to_response(next(request, **kwargs))
+        def finalize(result):
+            response = convert_to_response(result)
+            signed = _sign_csrf_token(self.secret, token)
+            response.set_cookie(
+                name=self.cookie_name,
+                value=signed,
+                max_age=self.cookie_max_age,
+                httponly=False,
+            )
+            return response
 
-        signed = _sign_csrf_token(self.secret, token)
-        response.set_cookie(
-            name=self.cookie_name,
-            value=signed,
-            max_age=self.cookie_max_age,
-            httponly=False,
-        )
+        result = next(request, **kwargs)
+        if inspect.isawaitable(result):
 
-        return response
+            async def await_result():
+                return finalize(await result)
+
+            return await_result()
+
+        return finalize(result)
 
 
 def secure_join(base: str, *paths: str) -> str:
