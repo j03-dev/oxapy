@@ -24,7 +24,9 @@ server = Oxapy(("127.0.0.1", 8000))
 | `attach(router)` | Attach a router; routers are checked in order until a match |
 | `cors(cors)` | Enable automatic CORS handling and preflight responses |
 | `template(template)` | Enable template rendering |
-| `max_connections(max_connections)` | Max concurrent connections (default `100`) |
+| `max_connections(max_connections)` | Max concurrent connections (default `1024`) |
+| `max_body_size(max_body_size)` | Max request body size in bytes (default `10485760` / 10 MiB) |
+| `header_read_timeout(seconds)` | Header and idle connection timeout in seconds (default `30`) |
 | `channel_capacity(channel_capacity)` | Internal pending-request buffer (default `100`) |
 | `wrap(wrapper)` | Install a global `(request, response)` wrapper for response transformation |
 | `async_mode()` | Enable async handlers; `run()` becomes awaitable |
