@@ -461,15 +461,6 @@ impl Serializer {
     ) -> PyResult<Value> {
         let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
-        if let Some(value) = cache(py)
-            .lock()
-            .into_py_exception()?
-            .get(&key)
-            .map(|entry| entry.schema.clone())
-        {
-            return Ok(value);
-        }
-
         // Guard against self-referential serializer definitions.
         if visiting.contains(&key) {
             let ty = if nullable {
@@ -545,14 +536,22 @@ impl Serializer {
 
         let final_schema = json!(schema);
 
-        cache(py).lock().into_py_exception()?.insert(
-            key,
-            SchemaCacheEntry {
-                _cls: cls.clone().unbind(),
-                schema: final_schema.clone(),
-                validator: None,
-            },
-        );
+        let mut entries = cache(py).lock().into_py_exception()?;
+        if let Some(entry) = entries.get_mut(&key) {
+            if entry.schema != final_schema {
+                entry.schema = final_schema.clone();
+                entry.validator = None;
+            }
+        } else {
+            entries.insert(
+                key,
+                SchemaCacheEntry {
+                    _cls: cls.clone().unbind(),
+                    schema: final_schema.clone(),
+                    validator: None,
+                },
+            );
+        }
 
         Ok(final_schema)
     }
@@ -564,6 +563,8 @@ impl Serializer {
     ) -> PyResult<Arc<jsonschema::Validator>> {
         let key: SchemaKey = (cls.as_ptr() as usize, nullable);
 
+        Self::json_schema_value(cls, nullable, py)?;
+
         let cached_validator = {
             let guard = cache(py).lock().into_py_exception()?;
             guard.get(&key).and_then(|entry| entry.validator.clone())
@@ -571,8 +572,6 @@ impl Serializer {
         if let Some(validator) = cached_validator {
             return Ok(validator);
         }
-
-        Self::json_schema_value(cls, nullable, py)?;
 
         let mut guard = cache(py).lock().into_py_exception()?;
         let Some(entry) = guard.get_mut(&key) else {
