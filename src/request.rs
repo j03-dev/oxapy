@@ -238,11 +238,12 @@ impl Request {
     fn get_cookie(&self, name: &str) -> Option<&str> {
         let cookie = self.headers.get(COOKIE)?;
         let cookie = cookie.to_str().ok()?;
-        let cookies = cookie.split(';');
-        for c in cookies {
-            let (k, v) = c.trim().split_once('=')?;
-            if k == name {
-                return Some(v);
+        for c in cookie.split(';') {
+            let Some((k, v)) = c.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                return Some(v.trim());
             }
         }
         None
@@ -282,7 +283,12 @@ impl Request {
         if self.method == Method::OPTIONS
             && let Some(ref cors) = ctx.cors
         {
-            return Response::try_from((**cors).clone())
+            let origin = self
+                .headers
+                .get(hyper::header::ORIGIN)
+                .and_then(|value| value.to_str().ok());
+            return cors
+                .preflight_response(origin)
                 .unwrap_or_else(Response::from)
                 .try_into();
         }

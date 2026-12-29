@@ -98,6 +98,21 @@ def error_handler(_request):
     return Status.INTERNAL_SERVER_ERROR
 
 
+@post("/csrf-submit")
+def csrf_submit(request):
+    return {"ok": True}
+
+
+@get("/cookie")
+def cookie_handler(request):
+    return {"value": request.get_cookie("target")}
+
+
+@get("/items/{item_id:int}")
+def item_handler(request, item_id):
+    return {"id": item_id}
+
+
 TRANSLATIONS = {"fr": {"hello": "Bonjour"}}
 
 
@@ -157,7 +172,9 @@ def main(static_dir: Path):
     template.load(str(static_dir / "templates" / "*.html"))
 
     csrf_router = (
-        Router().middleware(CsrfProtect(secret=b"test-secret")).route(tpl_csrf_auto)
+        Router()
+        .middleware(CsrfProtect(secret=b"test-secret"))
+        .routes([tpl_csrf_auto, csrf_submit])
     )
     template_router = Router().routes(
         [
@@ -188,6 +205,8 @@ def main(static_dir: Path):
                     query_handler,
                     redirect_handler,
                     error_handler,
+                    cookie_handler,
+                    item_handler,
                     static_file("/static", str(static_dir)),
                 ]
             )
@@ -221,6 +240,18 @@ def static_files_dir(tmp_path_factory):
 @pytest.fixture(scope="session")
 def oxapy_server(static_files_dir):
     """Run a mock Oxapy HTTP server for integration tests."""
+    import time
+
+    import requests
+
     thread = threading.Thread(target=lambda: main(static_files_dir), daemon=True)
     thread.start()
-    yield "http://127.0.0.1:9999"
+    base = "http://127.0.0.1:9999"
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            requests.get(f"{base}/api/v1/ping", timeout=0.2)
+            break
+        except requests.RequestException:
+            time.sleep(0.05)
+    yield base

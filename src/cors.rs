@@ -1,6 +1,8 @@
+use hyper::header::{HeaderValue, VARY};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::*;
 
+use crate::IntoPyException;
 use crate::response::Response;
 
 /// Cross-Origin Resource Sharing (CORS) configuration.
@@ -16,9 +18,9 @@ use crate::response::Response;
 ///
 /// Example:
 /// ```python
-/// from oxapy import HttpServer, Cors
+/// from oxapy import Oxapy, Cors
 ///
-/// app = HttpServer(("127.0.0.1", 8000))
+/// app = Oxapy(("127.0.0.1", 8000))
 ///
 /// # Set up CORS with custom configuration
 /// cors = Cors()
@@ -109,15 +111,88 @@ impl Cors {
     }
 }
 
-impl Cors {
-    pub fn apply_headers(&self, response: &mut Response) -> PyResult<()> {
-        response.insert_header("Access-Control-Allow-Origin", &self.origins.join(", "))?;
-        response.insert_header("Access-Control-Allow-Methods", &self.methods.join(", "))?;
-        response.insert_header("Access-Control-Allow-Headers", &self.headers.join(", "))?;
+/// Immutable, precomputed CORS policy stored by the server.
+#[derive(Clone, Debug)]
+pub struct CorsConfig {
+    origins: Vec<String>,
+    methods: String,
+    headers: String,
+    allow_credentials: bool,
+    max_age: String,
+}
+
+impl From<&Cors> for CorsConfig {
+    fn from(cors: &Cors) -> Self {
+        Self {
+            origins: cors.origins.clone(),
+            methods: cors.methods.join(", "),
+            headers: cors.headers.join(", "),
+            allow_credentials: cors.allow_credentials,
+            max_age: cors.max_age.to_string(),
+        }
+    }
+}
+
+impl CorsConfig {
+    pub fn apply_headers(
+        &self,
+        response: &mut Response,
+        request_origin: Option<&str>,
+    ) -> PyResult<()> {
+        let wildcard = self.origins.iter().any(|o| o == "*");
+
+        let allow_origin: Option<String> = if wildcard && !self.allow_credentials {
+            Some("*".to_string())
+        } else {
+            match request_origin {
+                Some(origin) if wildcard || self.origins.iter().any(|o| o == origin) => {
+                    Some(origin.to_string())
+                }
+                None if wildcard => Some("*".to_string()),
+                _ => None,
+            }
+        };
+
+        if let Some(origin) = allow_origin {
+            response.insert_header("Access-Control-Allow-Origin", &origin)?;
+            if origin != "*" || !wildcard || self.origins.len() > 1 {
+                self.append_vary_origin(response)?;
+            }
+        } else if !wildcard {
+            self.append_vary_origin(response)?;
+        }
+
+        response.insert_header("Access-Control-Allow-Methods", &self.methods)?;
+        response.insert_header("Access-Control-Allow-Headers", &self.headers)?;
         if self.allow_credentials {
             response.insert_header("Access-Control-Allow-Credentials", "true")?;
         }
-        response.insert_header("Access-Control-Max-Age", &self.max_age.to_string())?;
+        response.insert_header("Access-Control-Max-Age", &self.max_age)?;
         Ok(())
+    }
+
+    fn append_vary_origin(&self, response: &mut Response) -> PyResult<()> {
+        if let Some(existing) = response.headers.get(VARY)
+            && let Ok(value) = existing.to_str()
+        {
+            if value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            {
+                return Ok(());
+            }
+            let combined = format!("{value}, Origin");
+            let header_value = HeaderValue::from_str(&combined).into_py_exception()?;
+            response.headers.insert(VARY, header_value);
+            return Ok(());
+        }
+        response.insert_header("Vary", "Origin")?;
+        Ok(())
+    }
+
+    pub fn preflight_response(&self, request_origin: Option<&str>) -> PyResult<Response> {
+        let mut response = Response::from(crate::status::Status::NO_CONTENT);
+        self.apply_headers(&mut response, request_origin)?;
+        Ok(response)
     }
 }

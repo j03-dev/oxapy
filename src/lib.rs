@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cors::Cors;
-use exceptions::IntoPyException;
+use cors::{Cors, CorsConfig};
+use exceptions::{BadRequestError, IntoPyException};
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -61,7 +61,7 @@ struct ProcessRequest {
     match_route: Option<OwnedMatchRoute>,
     request: Request,
     response_sender: oneshot::Sender<Response>,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
     wrapper: Option<Arc<Py<PyAny>>>,
 }
 
@@ -72,7 +72,7 @@ struct Context {
     routers: Vec<Arc<Router>>,
     template: Option<Arc<Template>>,
     wrapper: Option<Arc<Py<PyAny>>>,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
     max_body_size: usize,
     header_read_timeout: Duration,
 }
@@ -237,7 +237,7 @@ struct HttpServer {
     app_data: Option<Arc<Py<PyAny>>>,
     wrapper: Option<Arc<Py<PyAny>>>,
     channel_capacity: usize,
-    cors: Option<Arc<Cors>>,
+    cors: Option<Arc<CorsConfig>>,
     is_async: bool,
     routers: Vec<Arc<Router>>,
     max_connections: Arc<Semaphore>,
@@ -415,7 +415,7 @@ impl HttpServer {
     /// server.cors(cors)
     /// ```
     fn cors(mut slf: PyRefMut<'_, Self>, cors: Cors) -> PyRefMut<'_, Self> {
-        slf.cors = Some(Arc::new(cors));
+        slf.cors = Some(Arc::new(CorsConfig::from(&cors)));
         slf
     }
 
@@ -674,6 +674,12 @@ impl HttpServer {
         req: hyper::Request<hyper::body::Incoming>,
         ctx: Arc<Context>,
     ) -> Result<hyper::Response<response::Body>, hyper::http::Error> {
+        let origin = req
+            .headers()
+            .get(hyper::header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
         match RequestBuilder::new(req)
             .with_app_data(&ctx.app_data)
             .with_template(&ctx.template)
@@ -687,7 +693,7 @@ impl HttpServer {
                 let mut response: Response = err.into();
                 if ctx.cors.is_some() {
                     response = response
-                        .apply_cors(&ctx.cors)
+                        .apply_cors(&ctx.cors, origin.as_deref())
                         .unwrap_or_else(Response::from);
                 }
                 response.try_into()
@@ -784,10 +790,16 @@ impl ProcessRequest {
             cors,
         } = self;
 
+        let origin = request
+            .headers
+            .get(hyper::header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
         let response = Self::dispatch(match_route, wrapper, request, is_async)
             .await
             .unwrap_or_else(Response::from)
-            .apply_cors(&cors)
+            .apply_cors(&cors, origin.as_deref())
             .unwrap_or_else(Response::from);
 
         let _ = response_sender.send(response);
@@ -873,7 +885,10 @@ fn build_route_params<'py>(
 
 fn parse_params_value<'py>(py: Python<'py>, value: &str, ty: &str) -> PyResult<Bound<'py, PyAny>> {
     match ty {
-        "int" => Ok(PyInt::new(py, value.parse::<i64>()?).into_any()),
+        "int" => value
+            .parse::<i64>()
+            .map(|parsed| PyInt::new(py, parsed).into_any())
+            .map_err(|_| PyErr::new::<BadRequestError, _>("Invalid integer parameter")),
         "str" => Ok(PyString::new(py, value).into_any()),
         "slug" => {
             static RE: PyOnceLock<Regex> = PyOnceLock::new();
