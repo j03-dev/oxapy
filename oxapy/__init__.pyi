@@ -56,9 +56,9 @@ class Cors:
     
     Example:
     ```python
-    from oxapy import HttpServer, Cors
+    from oxapy import Oxapy, Cors
     
-    app = HttpServer(("127.0.0.1", 8000))
+    app = Oxapy(("127.0.0.1", 8000))
     
     # Set up CORS with custom configuration
     cors = Cors()
@@ -516,10 +516,11 @@ class HttpServer:
         """
     def header_read_timeout(self, seconds: builtins.int) -> HttpServer:
         r"""
-        Set how long the server waits for a client to send request headers.
+        Set how long the server waits for a client to send request headers or
+        the next frame of a request body.
         
-        This also bounds idle keep-alive connections, which count toward
-        `max_connections` while they remain open.
+        This also bounds idle keep-alive and HTTP/2 connections, which count
+        toward `max_connections` while they remain open.
         
         Args:
             seconds (int): Timeout in seconds. Default is 30.
@@ -1783,7 +1784,7 @@ def render(request: Request, name: builtins.str, context: typing.Optional[dict] 
     ```
     """
 
-def send_file(path: builtins.str, request: Request | None = None) -> Response: ...
+def send_file(path: builtins.str, request: typing.Optional[Request] = None) -> Response: ...
 
 def static_file(path: builtins.str = '/static', directory: builtins.str = './static') -> Route: ...
 
