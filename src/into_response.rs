@@ -106,7 +106,7 @@ impl From<PyErr> for Response {
             let debug_enabled = std::env::var("DEBUG")
                 .ok()
                 .and_then(|v| v.parse::<bool>().ok())
-                .unwrap_or(true);
+                .unwrap_or(false);
             if debug_enabled {
                 value.display(py);
             }

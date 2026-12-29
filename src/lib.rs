@@ -91,25 +91,24 @@ impl ShutDownSignal {
         static INIT_LOCK: Mutex<()> = Mutex::new(());
         static SHUTDOWN: OnceLock<watch::Sender<u64>> = OnceLock::new();
 
-        {
-            let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if SHUTDOWN.get().is_none() {
-                let (tx, _rx) = watch::channel(0u64);
-                let signal_tx = tx.clone();
-                ctrlc::set_handler(move || {
-                    println!("\nShutting Down...");
-                    signal_tx.send_modify(|generation| {
-                        *generation = generation.wrapping_add(1);
-                    });
-                })
-                .into_py_exception()?;
-                let _ = SHUTDOWN.set(tx);
-            }
+        let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = SHUTDOWN.get() {
+            let generation = *tx.borrow();
+            let rx = tx.subscribe();
+            return Ok(Self { rx, generation });
         }
 
-        let tx = SHUTDOWN.get().expect("shutdown sender initialized");
+        let (tx, rx) = watch::channel(0u64);
         let generation = *tx.borrow();
-        let rx = tx.subscribe();
+        let signal_tx = tx.clone();
+        ctrlc::set_handler(move || {
+            println!("\nShutting Down...");
+            signal_tx.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
+        })
+        .into_py_exception()?;
+        let _ = SHUTDOWN.set(tx);
         Ok(Self { rx, generation })
     }
 
@@ -725,10 +724,12 @@ impl HttpServer {
                     let result = Self::handle_connection_request(req, ctx).await;
                     result.map(|response| {
                         let (parts, body) = response.into_parts();
+                        let response_activity = Arc::clone(&activity);
                         let body = BodyExt::boxed(BodyExt::map_frame(body, move |frame| {
-                            let _ = &activity_guard;
+                            response_activity.touch();
                             frame
                         }));
+                        drop(activity_guard);
                         hyper::Response::from_parts(parts, body)
                     })
                 }
