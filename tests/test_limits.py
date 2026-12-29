@@ -1,13 +1,15 @@
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 import requests
 
-from oxapy import Cors, Oxapy, Router, get, post
+from oxapy import Cors, FileStreaming, Oxapy, Router, get, post
 
 MAX_BODY_SIZE = 1024
+STREAM_PATH: Path | None = None
 
 
 def close_get(url, **kwargs):
@@ -31,18 +33,31 @@ def upload_handler(request):
     return {"files": list(request.files.keys()), "form": dict(request.form)}
 
 
+@get("/stream")
+def stream_handler(_request):
+    stream_path = STREAM_PATH
+    assert stream_path is not None
+    return FileStreaming(str(stream_path), buf_size=64 * 1024)
+
+
 def main():
     app = Oxapy(("127.0.0.1", 9998))
     app.max_connections(2)
     app.max_body_size(MAX_BODY_SIZE)
     app.header_read_timeout(1)
     app.cors(Cors())
-    router = Router().routes([body_handler, boom_handler, upload_handler])
+    routes = [body_handler, boom_handler, upload_handler, stream_handler]
+    router = Router().routes(routes)
     app.attach(router).run()
 
 
 @pytest.fixture(scope="module")
-def limited_server():
+def limited_server(tmp_path_factory):
+    global STREAM_PATH
+    STREAM_PATH = tmp_path_factory.mktemp("limited_server") / "stream.bin"
+    with STREAM_PATH.open("wb") as stream:
+        stream.truncate(32 * 1024 * 1024)
+
     thread = threading.Thread(target=main, daemon=True)
     thread.start()
     base = "http://127.0.0.1:9998"
@@ -183,6 +198,24 @@ def test_stalled_request_body_times_out_and_frees_slots(limited_server):
             sock.close()
 
 
+def test_stalled_response_stream_times_out_and_frees_slots(limited_server):
+    responses = []
+    try:
+        for _ in range(2):
+            response = requests.get(
+                f"{limited_server}/stream", stream=True, timeout=2
+            )
+            assert response.status_code == 200
+            responses.append(response)
+
+        time.sleep(1.5)
+        response = close_get(f"{limited_server}/boom", timeout=2)
+        assert response.status_code == 500
+    finally:
+        for response in responses:
+            response.close()
+
+
 def test_idle_http2_connection_times_out_and_frees_slots(limited_server):
     http2_preface = (
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -208,6 +241,18 @@ def test_idle_http2_connection_times_out_and_frees_slots(limited_server):
     finally:
         for sock in held_sockets:
             sock.close()
+
+
+def test_debug_defaults_to_silent_for_internal_errors(limited_server, monkeypatch, capfd):
+    capfd.readouterr()
+    monkeypatch.delenv("DEBUG", raising=False)
+    res = close_get(f"{limited_server}/boom")
+    assert res.status_code == 500
+    assert res.json()["detail"] == "Internal Server Error"
+    assert "secret" not in res.text
+    captured = capfd.readouterr()
+    assert "secret internal detail" not in captured.out
+    assert "secret internal detail" not in captured.err
 
 
 def test_debug_false_suppresses_internal_error_log(limited_server, monkeypatch, capfd):
