@@ -7,7 +7,10 @@ use pyo3::{Py, PyAny, prelude::*, types::PyMapping};
 use pyo3_stub_gen::derive::*;
 use regex::Regex;
 
-use crate::{IntoPyException, middleware::Middleware};
+use crate::{
+    IntoPyException,
+    middleware::{Middleware, MiddlewareChain},
+};
 
 pub type MatchRoute<'l> = matchit::Match<'l, 'l, &'l Arc<Route>>;
 
@@ -59,6 +62,7 @@ pub struct Route {
     pub path: String,
     pub handler: Arc<Py<PyAny>>,
     pub sequence: usize,
+    pub chain: Option<Arc<Py<PyAny>>>,
 }
 
 impl Default for Route {
@@ -68,6 +72,7 @@ impl Default for Route {
             path: String::default(),
             handler: Arc::new(py.None()),
             sequence: 0,
+            chain: None,
         })
     }
 }
@@ -120,7 +125,8 @@ macro_rules! methods {
                     method: stringify!($method).to_uppercase(),
                     path,
                     sequence: 0,
-                    handler: Arc::new(handler.unwrap_or(py.None()))
+                    handler: Arc::new(handler.unwrap_or(py.None())),
+                    chain: None,
                 })
             }
         )+
@@ -530,6 +536,10 @@ impl Router {
     /// ```
     fn route(&mut self, mut route: Route) -> PyResult<Self> {
         route.sequence = self.count;
+        route.chain = Some(Arc::new(Python::attach(|py| {
+            let middlewares = self.middlewares.as_deref().unwrap_or(&[]);
+            MiddlewareChain::build(py, middlewares, route.sequence, &route.handler)
+        })?));
         let method_router = self.routes.entry(route.method.clone()).or_default();
         self.count += 1;
 
