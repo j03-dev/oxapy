@@ -190,3 +190,58 @@ def test_async_handlers_run_concurrently(async_server):
 
     assert all(response.status_code == 200 for response in responses)
     assert elapsed < 2.0, f"20 async handlers took {elapsed:.2f}s"
+
+
+def test_async_session_middleware(async_server):
+    first = requests.get(f"{async_server}/session")
+    assert first.status_code == 200
+    assert first.json() == {"visits": 1}
+    signed = first.cookies.get("session")
+    assert signed
+
+    second = requests.get(
+        f"{async_server}/session",
+        headers={"Cookie": f"session={signed}"},
+    )
+    assert second.status_code == 200
+    assert second.json() == {"visits": 2}
+    assert second.cookies.get("session")
+
+
+def test_async_csrf_middleware(async_server):
+    get_res = requests.get(f"{async_server}/csrf")
+    assert get_res.status_code == 200
+    token = get_res.json()["token"]
+    signed = get_res.cookies.get("csrf_token")
+    assert signed
+
+    accepted = requests.post(
+        f"{async_server}/csrf",
+        headers={"X-CSRF-Token": token, "Cookie": f"csrf_token={signed}"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json() == {"ok": True}
+    assert accepted.cookies.get("csrf_token")
+
+    rejected = requests.post(f"{async_server}/csrf")
+    assert rejected.status_code == 403
+
+
+def test_async_chained_session_and_csrf_middleware(async_server):
+    get_res = requests.get(f"{async_server}/both")
+    assert get_res.status_code == 200
+    token = get_res.json()["token"]
+    csrf_signed = get_res.cookies.get("csrf_token")
+    session_signed = get_res.cookies.get("session")
+    assert csrf_signed
+    assert session_signed
+
+    accepted = requests.post(
+        f"{async_server}/both",
+        headers={
+            "X-CSRF-Token": token,
+            "Cookie": f"csrf_token={csrf_signed}; session={session_signed}",
+        },
+    )
+    assert accepted.status_code == 200
+    assert accepted.json() == {"ok": True, "both": True}
