@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pyo3::{Py, PyAny, PyResult, Python, call::PyCallArgs, prelude::*, types::PyDict};
+use pyo3::{Py, PyAny, PyResult, Python, prelude::*, types::PyDict};
 
 #[derive(Clone, Debug)]
 pub struct Middleware {
@@ -20,50 +20,32 @@ impl Middleware {
 pub struct MiddlewareChain;
 
 impl MiddlewareChain {
-    pub fn execute<'py, A>(
-        py: Python<'py>,
-        middlewares: &[Middleware],
-        route_sequence: usize,
-        route_handler: &Py<PyAny>,
-        args: A,
-        kwargs: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Py<PyAny>>
-    where
-        A: PyCallArgs<'py>,
-    {
-        let handler =
-            Self::build_middleware_chain(py, middlewares, route_sequence, route_handler, 0)?;
-        handler.call(py, args, kwargs)
-    }
-
-    fn build_middleware_chain(
+    /// Build the middleware chain once (at route registration time).
+    ///
+    /// Each layer is `functools.partial(middleware, next=inner)` so calling the
+    /// chain with `(request, **route_params)` invokes
+    /// `middleware(request, next=inner, **route_params)`.
+    pub fn build(
         py: Python<'_>,
         middlewares: &[Middleware],
         route_sequence: usize,
         route_handler: &Py<PyAny>,
-        index: usize,
     ) -> PyResult<Py<PyAny>> {
-        let Some(middleware) = middlewares
-            .get(index)
+        let partial = py.import("functools")?.getattr("partial")?;
+        let mut current: Py<PyAny> = route_handler.clone_ref(py);
+
+        for middleware in middlewares
+            .iter()
+            .rev()
             .filter(|m| m.sequence <= route_sequence)
-        else {
-            return Ok(route_handler.clone_ref(py));
-        };
-        let next = Self::build_middleware_chain(
-            py,
-            middlewares,
-            route_sequence,
-            route_handler,
-            index + 1,
-        )?;
-        let globals = PyDict::new(py);
-        globals.set_item("middleware", middleware.handler.clone_ref(py))?;
-        globals.set_item("next", next)?;
-        let wrapper = py.eval(
-            c"lambda *args, **kwargs: middleware(next=next, *args, **kwargs)",
-            Some(&globals),
-            None,
-        )?;
-        Ok(wrapper.into())
+        {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("next", &current)?;
+            current = partial
+                .call((middleware.handler.as_ref(),), Some(&kwargs))?
+                .unbind();
+        }
+
+        Ok(current)
     }
 }
