@@ -301,7 +301,9 @@ class Session:
         self.max_age = max_age
         self.samesite = samesite
 
-    def __call__(self, request, next, **kwargs) -> Response:
+    def __call__(
+        self, request, next, **kwargs
+    ) -> Response | typing.Awaitable[Response]:
         cookie = request.get_cookie("session")
 
         session_data = {}
@@ -478,7 +480,9 @@ class CsrfProtect:
         self.cookie_max_age = cookie_max_age
         self.safe_methods = safe_methods
 
-    def __call__(self, request, next, **kwargs) -> Response:
+    def __call__(
+        self, request, next, **kwargs
+    ) -> Response | typing.Awaitable[Response]:
         raw_cookie = request.get_cookie(self.cookie_name)
         token = None
         if raw_cookie:
