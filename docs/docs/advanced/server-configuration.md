@@ -26,7 +26,9 @@ server = (
     .attach(admin_api)
     .cors(cors_config)             # automatic CORS handling
     .template(template)            # template engine
-    .max_connections(1000)         # max concurrent connections (default 100)
+    .max_connections(1000)         # max concurrent connections (default 1024)
+    .max_body_size(5 * 1024 * 1024)  # max request body in bytes (default 10 MiB)
+    .header_read_timeout(15)       # header/idle timeout in seconds (default 30)
     .channel_capacity(200)         # pending-request buffer (default 100)
     .wrap(global_wrapper)          # global response wrapper
 )
@@ -48,7 +50,15 @@ server = (
 
 ### max_connections
 
-`server.max_connections(n)` — maximum concurrent connections (default **100**). When the limit is reached, further connections wait for a slot.
+`server.max_connections(n)` — maximum concurrent connections (default **1024**). When the limit is reached, further connections wait for a slot. A stalled or idle connection releases its slot after `header_read_timeout`.
+
+### max_body_size
+
+`server.max_body_size(n)` — maximum request body size in bytes (default **10 MiB** / `10485760`). Requests exceeding the limit are rejected with `413 Payload Too Large` and `Connection: close`; the limit is enforced while streaming, so oversized chunked bodies stop early.
+
+### header_read_timeout
+
+`server.header_read_timeout(seconds)` — deadline for receiving request headers and for idle HTTP/1.1 keep-alive or HTTP/2 connections (default **30** seconds). Stalled request bodies and idle connections are closed and release their connection slot.
 
 ### channel_capacity
 

@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 use ahash::{HashMap, HashMapExt};
 use http_body_util::BodyExt;
-use hyper::body::{Body as _, Bytes};
-use hyper::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
+use hyper::body::Bytes;
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Uri};
 use pyo3::{
     exceptions::{PyAttributeError, PyException},
@@ -16,9 +17,7 @@ use url::form_urlencoded;
 
 use crate::response::Response;
 use crate::status::Status;
-use crate::{
-    Context, IntoPyException, ProcessRequest, json, multipart::File, templating::Template,
-};
+use crate::{Context, ProcessRequest, json, multipart::File, templating::Template};
 use crate::{middleware::Middleware, routing::OwnedMatchRoute};
 use crate::{multipart::parse_multipart, response::Body};
 
@@ -354,14 +353,48 @@ impl Request {
     }
 }
 
+pub enum RequestBuildError {
+    BadRequest(String),
+    PayloadTooLarge,
+    RequestTimeout,
+}
+
+impl From<RequestBuildError> for Response {
+    fn from(err: RequestBuildError) -> Self {
+        match err {
+            RequestBuildError::BadRequest(detail) => {
+                let body = serde_json::json!({ "detail": detail }).to_string();
+                Response::from(Status::BAD_REQUEST).set_body(body)
+            }
+            RequestBuildError::PayloadTooLarge => {
+                let body = serde_json::json!({ "detail": "Payload Too Large" }).to_string();
+                let mut response = Response::from(Status::PAYLOAD_TOO_LARGE).set_body(body);
+                let _ = response.insert_header("Connection", "close");
+                response
+            }
+            RequestBuildError::RequestTimeout => {
+                let body = serde_json::json!({ "detail": "Request Timeout" }).to_string();
+                let mut response = Response::from(Status::REQUEST_TIMEOUT).set_body(body);
+                let _ = response.insert_header("Connection", "close");
+                response
+            }
+        }
+    }
+}
+
 pub struct RequestBuilder {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     app_data: Option<Arc<Py<PyAny>>>,
     template: Option<Arc<Template>>,
+    max_body_size: usize,
+    body_read_timeout: Duration,
     body: hyper::body::Incoming,
 }
+
+pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RequestBuilder {
     pub fn new(req: hyper::Request<hyper::body::Incoming>) -> Self {
@@ -374,6 +407,8 @@ impl RequestBuilder {
             body,
             app_data: None,
             template: None,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
     }
 
@@ -387,7 +422,17 @@ impl RequestBuilder {
         self
     }
 
-    pub async fn build(self) -> PyResult<Request> {
+    pub fn with_max_body_size(mut self, max_body_size: usize) -> Self {
+        self.max_body_size = max_body_size;
+        self
+    }
+
+    pub fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
+        self.body_read_timeout = body_read_timeout;
+        self
+    }
+
+    pub async fn build(self) -> Result<Request, RequestBuildError> {
         let mut request = Request {
             method: self.method,
             uri: self.uri,
@@ -395,10 +440,36 @@ impl RequestBuilder {
             ..Default::default()
         };
 
-        let bytes = match self.body.size_hint().upper() {
-            Some(0) => Bytes::new(),
-            _ => self.body.collect().await.into_py_exception()?.to_bytes(),
-        };
+        if let Some(len) = request
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            && len > self.max_body_size
+        {
+            return Err(RequestBuildError::PayloadTooLarge);
+        }
+
+        let mut body = self.body;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let next = match tokio::time::timeout(self.body_read_timeout, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => return Err(RequestBuildError::RequestTimeout),
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            let frame = frame
+                .map_err(|_| RequestBuildError::BadRequest("Failed to read request body".into()))?;
+            if let Some(data) = frame.data_ref() {
+                if buf.len().saturating_add(data.len()) > self.max_body_size {
+                    return Err(RequestBuildError::PayloadTooLarge);
+                }
+                buf.extend_from_slice(data);
+            }
+        }
+        let bytes = Bytes::from(buf);
 
         if let Some(content_type) = request
             .headers
@@ -406,9 +477,10 @@ impl RequestBuilder {
             .and_then(|value| value.to_str().ok())
         {
             if content_type.starts_with("multipart/form-data") {
-                let parsed_multipart = parse_multipart(content_type, bytes)
-                    .await
-                    .into_py_exception()?;
+                let parsed_multipart =
+                    parse_multipart(content_type, bytes).await.map_err(|_| {
+                        RequestBuildError::BadRequest("Invalid multipart/form-data body".into())
+                    })?;
                 request.form = parsed_multipart.fields;
                 request.files = parsed_multipart.files;
             } else if content_type.starts_with("application/json") {
