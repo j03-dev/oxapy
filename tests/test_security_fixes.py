@@ -59,6 +59,13 @@ def test_csrf_rejects_missing_or_invalid_token(oxapy_server):
     )
     assert res.status_code == 403
 
+    res = session.post(
+        f"{base}/csrf-submit",
+        data={"_csrf_token": "invalid-é"},
+        headers={"Cookie": f"csrf_token={signed}"},
+    )
+    assert res.status_code == 403
+
 
 def test_get_cookie_skips_malformed_cookie_segments(oxapy_server):
     res = requests.get(
