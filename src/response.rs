@@ -1,10 +1,11 @@
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt::Write;
 use std::fs;
 use std::str::{self, FromStr};
 use std::sync::Arc;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::StatusCode;
 use hyper::{
@@ -22,7 +23,7 @@ use tokio_util::io::ReaderStream;
 use crate::cors::CorsConfig;
 use crate::{IntoPyException, Status, json};
 
-pub type Body = BoxBody<Bytes, Infallible>;
+pub type Body = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
 #[derive(Clone)]
 pub enum ResponseBody {
@@ -359,16 +360,14 @@ pub(crate) fn stream_file(
     Arc::new(move || {
         let path = Arc::clone(&path);
         let buf_size = buf_size.max(1);
-        let open_file = async move { tokio::fs::File::open(&*path).await.ok() };
-        let file_stream = stream::once(open_file);
-        let chunk_stream = file_stream
-            .filter_map(|file| async move { file })
-            .flat_map(move |file| ReaderStream::with_capacity(file, buf_size))
-            .filter_map(|chunk| async move {
-                chunk
-                    .ok()
-                    .map(|bytes| Ok::<_, Infallible>(Frame::data(bytes)))
-            });
+        let open_file = async move {
+            let file = tokio::fs::File::open(&*path).await?;
+            Ok::<_, std::io::Error>(ReaderStream::with_capacity(file, buf_size))
+        };
+        let chunk_stream = stream::once(open_file)
+            .try_flatten()
+            .map_ok(Frame::data)
+            .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>);
         BodyExt::boxed(StreamBody::new(Box::pin(chunk_stream)))
     })
 }
@@ -523,7 +522,13 @@ impl TryFrom<Response> for hyper::Response<Body> {
         } = response;
 
         let body: Body = match body {
-            ResponseBody::Bytes(b) => BodyExt::boxed(Full::new(b)),
+            ResponseBody::Bytes(b) => {
+                let full_body =
+                    Full::new(b).map_err(|error: Infallible| -> Box<dyn Error + Send + Sync> {
+                        match error {}
+                    });
+                BodyExt::boxed(full_body)
+            }
             ResponseBody::Stream(make) => make(),
         };
 
@@ -531,5 +536,28 @@ impl TryFrom<Response> for hyper::Response<Body> {
         *res.status_mut() = StatusCode::from_u16(status as u16)?;
         *res.headers_mut() = headers; // move, no clone
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn stream_file_preserves_open_errors() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("oxapy-stream-{}-{timestamp}", std::process::id()));
+        std::fs::write(&path, b"stream error test").unwrap();
+        let make_stream = stream_file(Arc::new(path.to_string_lossy().into_owned()), 1024);
+        std::fs::remove_file(path).unwrap();
+
+        let mut body = make_stream();
+        let frame = body.frame().await;
+        assert!(matches!(frame, Some(Err(_))));
     }
 }
