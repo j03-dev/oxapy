@@ -1,27 +1,29 @@
 use std::convert::Infallible;
+use std::error::Error;
+use std::fmt::Write;
 use std::fs;
-use std::io::Read;
 use std::str::{self, FromStr};
 use std::sync::Arc;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::StatusCode;
 use hyper::{
     HeaderMap,
     body::{Bytes, Frame},
-    header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, LOCATION},
+    header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, LOCATION},
     http::HeaderValue,
 };
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyIsADirectoryError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use pyo3_stub_gen::derive::*;
+use tokio_util::io::ReaderStream;
 
 use crate::cors::CorsConfig;
 use crate::{IntoPyException, Status, json};
 
-pub type Body = BoxBody<Bytes, Infallible>;
+pub type Body = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
 #[derive(Clone)]
 pub enum ResponseBody {
@@ -245,8 +247,6 @@ impl Response {
         secure: bool,
         samesite: &str,
     ) -> PyResult<()> {
-        use std::fmt::Write;
-
         let mut cookie_header = String::with_capacity(128);
         write!(
             cookie_header,
@@ -351,25 +351,25 @@ impl Redirect {
     }
 }
 
-struct ChunkIter {
-    file: fs::File,
+/// Build a streaming body that opens and reads the file asynchronously via
+/// `tokio::fs`, so file I/O never blocks Tokio worker threads.
+pub(crate) fn stream_file(
+    path: Arc<String>,
     buf_size: usize,
-}
-
-impl Iterator for ChunkIter {
-    type Item = Bytes;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut buf = vec![0; self.buf_size];
-        match self.file.read(&mut buf) {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some(Bytes::from(buf))
-            }
-            Err(_) => None,
-        }
-    }
+) -> Arc<dyn Fn() -> Body + Send + Sync> {
+    Arc::new(move || {
+        let path = Arc::clone(&path);
+        let buf_size = buf_size.max(1);
+        let open_file = async move {
+            let file = tokio::fs::File::open(&*path).await?;
+            Ok::<_, std::io::Error>(ReaderStream::with_capacity(file, buf_size))
+        };
+        let chunk_stream = stream::once(open_file)
+            .try_flatten()
+            .map_ok(Frame::data)
+            .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>);
+        BodyExt::boxed(StreamBody::new(Box::pin(chunk_stream)))
+    })
 }
 
 /// HTTP file streaming response for efficiently serving large files.
@@ -481,25 +481,25 @@ impl FileStreaming {
         status: Status,
         content_type: &str,
     ) -> PyResult<PyClassInitializer<Self>> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            let error_message = format!("{path} is not a regular file");
+            let error = PyIsADirectoryError::new_err(error_message);
+            return Err(error);
+        }
         fs::File::open(path)?;
 
         let content_type: HeaderValue = content_type.parse().into_py_exception()?;
 
         let path = Arc::new(path.to_owned());
-        let make: Arc<dyn Fn() -> Body + Send + Sync> = {
-            let path = Arc::clone(&path);
-            Arc::new(move || {
-                let file =
-                    fs::File::open(&*path).expect("file existed at construction but vanished");
-                let chunk_iter = ChunkIter { file, buf_size };
-                let stream = stream::iter(chunk_iter).map(|b| Ok(Frame::data(b)));
-                BodyExt::boxed(StreamBody::new(Box::pin(stream)))
-            })
-        };
+        let make = stream_file(path, buf_size);
 
-        let mut headers = HeaderMap::with_capacity(2);
+        let mut headers = HeaderMap::with_capacity(3);
         headers.insert(CONTENT_TYPE, content_type);
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let content_length = metadata.len().to_string();
+        let content_length = HeaderValue::from_str(&content_length).into_py_exception()?;
+        headers.insert(CONTENT_LENGTH, content_length);
 
         Ok(PyClassInitializer::from(Response {
             status,
@@ -522,7 +522,13 @@ impl TryFrom<Response> for hyper::Response<Body> {
         } = response;
 
         let body: Body = match body {
-            ResponseBody::Bytes(b) => BodyExt::boxed(Full::new(b)),
+            ResponseBody::Bytes(b) => {
+                let full_body =
+                    Full::new(b).map_err(|error: Infallible| -> Box<dyn Error + Send + Sync> {
+                        match error {}
+                    });
+                BodyExt::boxed(full_body)
+            }
             ResponseBody::Stream(make) => make(),
         };
 
@@ -530,5 +536,28 @@ impl TryFrom<Response> for hyper::Response<Body> {
         *res.status_mut() = StatusCode::from_u16(status as u16)?;
         *res.headers_mut() = headers; // move, no clone
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn stream_file_preserves_open_errors() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("oxapy-stream-{}-{timestamp}", std::process::id()));
+        std::fs::write(&path, b"stream error test").unwrap();
+        let make_stream = stream_file(Arc::new(path.to_string_lossy().into_owned()), 1024);
+        std::fs::remove_file(path).unwrap();
+
+        let mut body = make_stream();
+        let frame = body.frame().await;
+        assert!(matches!(frame, Some(Err(_))));
     }
 }

@@ -7,7 +7,6 @@ import time
 import base64
 import signal
 import typing
-import mimetypes
 import hmac
 import orjson as json
 import hashlib
@@ -536,30 +535,9 @@ def static_file(path: str = "/static", directory: str = "./static"):
     @get(f"{path}/{{*path}}")
     def handler(request: Request, path: str):
         file_path = secure_join(directory, path)
-        return send_file(file_path)
+        return send_file(file_path, request)
 
     return handler
-
-
-def send_file(path: str) -> Response:
-    r"""
-    Create Response for sending file.
-
-    Args:
-        path (str): The full path to the file on the server's file system.
-    Returns:
-        Response: A Response with file content
-    """
-    if not os.path.exists(path):
-        raise exceptions.NotFoundError("Requested file not found")
-
-    if not os.path.isfile(path):
-        raise exceptions.ForbiddenError("Not a file")
-
-    with open(path, "rb") as f:
-        content = f.read()
-    content_type, _ = mimetypes.guess_type(path)
-    return Response(content, content_type=content_type or "application/octet-stream")
 
 
 __all__ = (
