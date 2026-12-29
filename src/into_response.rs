@@ -6,7 +6,7 @@ use hyper::{
 use pyo3::{Py, prelude::*, types::PyAny};
 
 use crate::{
-    Response, cors::Cors, exceptions::IntoPyException, exceptions::*, json, response::ResponseBody,
+    Response, exceptions::IntoPyException, exceptions::*, json, response::ResponseBody,
     status::Status,
 };
 
@@ -90,39 +90,29 @@ impl From<Status> for Response {
 impl From<PyErr> for Response {
     fn from(value: PyErr) -> Self {
         Python::attach(|py| {
-            let status = match value.is_instance_of::<ClientError>(py) {
-                true if value.is_instance_of::<UnauthorizedError>(py) => Status::UNAUTHORIZED,
-                true if value.is_instance_of::<ForbiddenError>(py) => Status::FORBIDDEN,
-                true if value.is_instance_of::<NotFoundError>(py) => Status::NOT_FOUND,
-                true if value.is_instance_of::<ConflictError>(py) => Status::CONFLICT,
-                true => Status::BAD_REQUEST,
-                false => {
-                    let debug = std::env::var("DEBUG")
-                        .ok()
-                        .and_then(|v| v.parse::<bool>().ok())
-                        .unwrap_or(true);
-                    if debug {
-                        value.display(py);
-                    }
-                    Status::INTERNAL_SERVER_ERROR
-                }
-            };
-            let response = Response::from(status);
-            let detail = value.value(py).to_string().replace('"', "'");
-            let body = serde_json::json!({ "detail": detail }).to_string();
-            response.set_body(body)
+            if value.is_instance_of::<ClientError>(py) {
+                let status = match value.is_instance_of::<UnauthorizedError>(py) {
+                    true => Status::UNAUTHORIZED,
+                    false if value.is_instance_of::<ForbiddenError>(py) => Status::FORBIDDEN,
+                    false if value.is_instance_of::<NotFoundError>(py) => Status::NOT_FOUND,
+                    false if value.is_instance_of::<ConflictError>(py) => Status::CONFLICT,
+                    false => Status::BAD_REQUEST,
+                };
+                let detail = value.value(py).to_string();
+                return Response::from(status)
+                    .set_body(serde_json::json!({ "detail": detail }).to_string());
+            }
+
+            let debug_enabled = std::env::var("DEBUG")
+                .ok()
+                .and_then(|v| v.parse::<bool>().ok())
+                .unwrap_or(false);
+            if debug_enabled {
+                value.display(py);
+            }
+            let body = serde_json::json!({ "detail": "Internal Server Error" }).to_string();
+            Response::from(Status::INTERNAL_SERVER_ERROR).set_body(body)
         })
-    }
-}
-
-impl TryFrom<Cors> for Response {
-    type Error = PyErr;
-
-    #[inline]
-    fn try_from(cors: Cors) -> Result<Self, Self::Error> {
-        let mut response = Response::from(Status::NO_CONTENT);
-        cors.apply_headers(&mut response)?;
-        Ok(response)
     }
 }
 

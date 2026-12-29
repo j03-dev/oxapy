@@ -351,6 +351,23 @@ def _verify_csrf_token(secret: bytes, signed: str) -> str | None:
         return None
 
 
+def _is_valid_csrf_submission(
+    secret: bytes,
+    submitted: object,
+    expected: str,
+) -> bool:
+    if not isinstance(submitted, str):
+        return False
+    if not submitted.isascii():
+        return False
+    if hmac.compare_digest(submitted, expected):
+        return True
+    verified = _verify_csrf_token(secret, submitted)
+    if verified is None:
+        return False
+    return hmac.compare_digest(verified, expected)
+
+
 class CsrfProtect:
     """
     CSRF protection middleware using the Double Submit Cookie pattern.
@@ -472,7 +489,7 @@ class CsrfProtect:
                 except Exception:
                     pass
 
-            if not submitted or not hmac.compare_digest(submitted, token):
+            if not _is_valid_csrf_submission(self.secret, submitted, token):
                 raise exceptions.ForbiddenError("CSRF token missing or invalid")
 
             response = convert_to_response(next(request, **kwargs))

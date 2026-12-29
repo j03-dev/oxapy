@@ -495,6 +495,43 @@ class HttpServer:
         server.max_connections(1000)
         ```
         """
+    def max_body_size(self, max_body_size: builtins.int) -> HttpServer:
+        r"""
+        Set the maximum allowed request body size in bytes.
+        
+        Requests whose body exceeds this limit are rejected with
+        `413 Payload Too Large`. The limit is enforced while the body is
+        streamed, so oversized chunked bodies are stopped as early as possible.
+        
+        Args:
+            max_body_size (int): Maximum body size in bytes. Default is 10 MB (10485760).
+        
+        Returns:
+            Self
+        
+        Example:
+        ```python
+        server.max_body_size(5 * 1024 * 1024)
+        ```
+        """
+    def header_read_timeout(self, seconds: builtins.int) -> HttpServer:
+        r"""
+        Set how long the server waits for a client to send request headers.
+        
+        This also bounds idle keep-alive connections, which count toward
+        `max_connections` while they remain open.
+        
+        Args:
+            seconds (int): Timeout in seconds. Default is 30.
+        
+        Returns:
+            Self
+        
+        Example:
+        ```python
+        server.header_read_timeout(15)
+        ```
+        """
     def channel_capacity(self, channel_capacity: builtins.int) -> HttpServer:
         r"""
         Set the internal channel capacity for handling requests.
