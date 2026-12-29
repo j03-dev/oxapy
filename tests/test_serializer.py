@@ -99,6 +99,24 @@ def test_validator_is_reused_and_validation_still_works():
             invalid.is_valid()
 
 
+def test_mutating_field_invalidates_cached_schema_and_validator():
+    class UserSerializer(serializer.Serializer):
+        name = serializer.CharField(min_length=3)
+
+    valid = UserSerializer('{"name": "Alice"}')
+    valid.is_valid()
+    assert UserSerializer().schema()["properties"]["name"]["minLength"] == 3
+
+    UserSerializer.name.min_length = 5
+
+    invalid = UserSerializer('{"name": "abcd"}')
+    with pytest.raises(serializer.ValidationException):
+        invalid.is_valid()
+
+    schema = UserSerializer().schema()
+    assert schema["properties"]["name"]["minLength"] == 5
+
+
 def test_self_referential_serializer_schema_does_not_recurse_forever():
     class Node(serializer.Serializer):
         name = serializer.CharField()
