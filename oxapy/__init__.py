@@ -359,6 +359,8 @@ def _is_valid_csrf_submission(
 ) -> bool:
     if not isinstance(submitted, str):
         return False
+    if not submitted.isascii():
+        return False
     if hmac.compare_digest(submitted, expected):
         return True
     verified = _verify_csrf_token(secret, submitted)
